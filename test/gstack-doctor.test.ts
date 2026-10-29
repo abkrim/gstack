@@ -27,7 +27,7 @@ const COPIED = [
   'autoplan/SKILL.md', // its frontmatter registers the autoplan hook the hooks-row test breaks
   'bin/gstack-launch-probe.sh',
   'bin/gstack-doctor-check.sh', 'bin/gstack-doctor-components.sh', 'bin/gstack-runtime-pins.ts', 'lib/runtime-pins.ts',
-  'bin/gstack-windows-bash.ts', 'lib/script-invocation.ts', 'lib/bun-isolation.ts', 'lib/result-codes.ts', 'lib/result-codes-release.ts', 'lib/result-codes-capy.ts', // the windows bash row
+  'bin/gstack-windows-bash.ts', 'lib/script-invocation.ts', 'lib/bun-isolation.ts', 'lib/result-codes.ts', 'lib/result-codes-release.ts', 'lib/result-codes-capy.ts', 'lib/result-codes-budget.ts', // the windows bash row
 ];
 const bases: string[] = [];
 afterEach(() => { for (const b of bases.splice(0)) fs.rmSync(b, { recursive: true, force: true }); });
@@ -505,6 +505,20 @@ describe('gstack-doctor --check', () => {
     expect(r.rows.privacy.rest).toBe('telemetry=off artifacts_sync=off codex_reviews=enabled update_check=true');
     expect(r.rows['state-root'].rest).toContain('durable=yes');
     expect(probeCalls(f)).not.toContain('probe-model');
+  });
+
+  // Value: protects=the --check state-root row names the variable that selected the root, after earlier rows read config;
+  //   fails_when=an in-process config read reselects the root from the doctor's own GSTACK_STATE_ROOT;
+  //   why_new=every other fixture sets GSTACK_STATE_ROOT itself, so a wrong "selected by" still reads GSTACK_STATE_ROOT; seam=none;
+  //   no_claim=CLAUDE_PLUGIN_DATA and default selection (GSTACK_HOME stands in for every selector other than GSTACK_STATE_ROOT)
+  test('the state-root row names GSTACK_HOME when GSTACK_HOME selected the root, in text and JSON', () => {
+    const f = makeFixture();
+    installCodex(f);
+    const byHome = { GSTACK_STATE_ROOT: '', GSTACK_HOME: f.state };
+    const r = row(f, [], byHome);
+    expect(r.rows['state-root'].rest, r.out).toContain('(selected by GSTACK_HOME;');
+    const json = JSON.parse(doctor(f, ['--json'], byHome).out);
+    expect(json.rows.find((x: { id: string }) => x.id === 'state-root').detail).toContain('(selected by GSTACK_HOME;');
   });
 
   test('--for autoplan: healthy Capy machine with Claude subagents as the outside voice and no Codex CLI passes', () => {
