@@ -10,11 +10,11 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
-  collectFreeTestFiles, createFreeCiPlan, eligibleFreeRetryFiles, parseCliOptions, runFreeShard, TREE_MUTATING, verifyFreeCiResults,
+  collectFreeTestFiles, createFreeCiPlan, eligibleFreeRetryFiles, parseCliOptions, runFreeShard, TREE_MUTATING, validateFreeCiPlan, verifyFreeCiResults,
   type FreeCiResult, type FreeShardOutcome,
 } from '../scripts/test-free-shards';
 import {
-  assertSoloSeedSample, assignSubShards, ciRunContext, FREE_JOBS_INVALID, mergeSubShardOutcomes, parseJobsFlag, parseJunitCounts,
+  assertSoloSeedSample, assignSubShards, ciRunContext, FREE_JOBS_INVALID, mergeSubShardOutcomes, parseJobsFlag, parseJunitCounts, plannedShardJobs, plannedShardJobsProblem,
   readJunitReport, runCiShard, SLOW_UNDER_LOAD, subShardRecordProblems, subShardTimeoutText, validateJobsForShard, type CiShardDeps, type RunShardOptions,
 } from '../scripts/lib/shard-jobs';
 
@@ -89,6 +89,52 @@ describe('--jobs validation (FREE_JOBS_INVALID)', () => {
   });
 });
 
+describe('per-shard k in the plan (--ci-plan --shard-jobs)', () => {
+  test('--shard-jobs belongs to --ci-plan only and takes the same positive whole numbers', () => {
+    const base = ['--ci-plan', 'plan.json', '--shards', '4'];
+    expect(parseCliOptions([...base, '--shard-jobs', '2']).shardJobs).toBe(2);
+    expect('shardJobs' in parseCliOptions(base)).toBe(false);
+    for (const raw of ['0', '2.5', 'x']) expect(() => parseCliOptions([...base, '--shard-jobs', raw])).toThrow(`${FREE_JOBS_INVALID}: --shard-jobs needs a positive whole number`);
+    expect(() => parseCliOptions(['--shard-jobs', '2'])).toThrow(`${FREE_JOBS_INVALID}: --shard-jobs needs --ci-plan`);
+    expect(() => parseCliOptions(['--ci-run', 'p.json', '--shard', '1', '--result', 'r.json', '--shard-jobs', '2'])).toThrow(FREE_JOBS_INVALID);
+  });
+
+  test('each shard plans min(k, its parallel files); the exclusive shard and one-file shards stay one child, and k = 1 keeps the plan id', () => {
+    const withExclusive = [...files, EXCLUSIVE];
+    const plain = createFreeCiPlan(withExclusive, 3, durations, 'revision-a');
+    expect(createFreeCiPlan(withExclusive, 3, durations, 'revision-a', 1)).toEqual(plain);
+    expect(plain.shards.every(shard => !('jobs' in shard))).toBe(true);
+    const planned = createFreeCiPlan(withExclusive, 3, durations, 'revision-a', 4);
+    expect(planned.id).not.toBe(plain.id);
+    expect(planned.shards.map(shard => shard.files)).toEqual(plain.shards.map(shard => shard.files));
+    const exclusiveShard = planned.shards.at(-1)!;
+    expect(exclusiveShard.files).toEqual([EXCLUSIVE]);
+    expect('jobs' in exclusiveShard).toBe(false);
+    for (const shard of planned.shards.slice(0, -1)) expect(shard.jobs).toBe(Math.min(4, shard.files.length) > 1 ? Math.min(4, shard.files.length) : undefined);
+    expect(() => validateFreeCiPlan(planned, withExclusive, 'revision-a')).not.toThrow();
+    expect(plannedShardJobs(['a', 'b', 'c'], 2, file => file === 'a')).toBe(2);
+    expect(plannedShardJobs(['a', 'b'], 4, file => file === 'a')).toBeUndefined();
+    expect(plannedShardJobs([], 4, () => false)).toBeUndefined();
+  });
+
+  test('a plan whose per-shard k is out of range is invalid, and every shard result must have run at its planned k', () => {
+    const isSerial = (file: string) => file === EXCLUSIVE;
+    expect(plannedShardJobsProblem({ shard: 1, files }, isSerial)).toBeNull();
+    expect(plannedShardJobsProblem({ shard: 1, files, jobs: 7 }, isSerial)).toBeNull();
+    for (const jobs of [1, 0, 8, 2.5, '2']) expect(plannedShardJobsProblem({ shard: 1, files, jobs }, isSerial)).toContain('CI shard 1 plans --jobs');
+    expect(plannedShardJobsProblem({ shard: 2, files: [EXCLUSIVE, files[0]], jobs: 2 }, isSerial)).toContain('for 1 parallel file(s)');
+    const plan = createFreeCiPlan(files, 1, durations, 'revision-a', 2);
+    expect(plan.shards[0].jobs).toBe(2);
+    const tampered = structuredClone(plan);
+    tampered.shards[0].jobs = 99;
+    expect(() => validateFreeCiPlan(tampered, files, 'revision-a')).toThrow();
+    const k1: FreeCiResult = { planId: plan.id, revision: 'revision-a', outcome: passed(plan.shards[0].files), retry: null };
+    expect(() => verifyFreeCiResults(plan, [k1])).toThrow('CI shard 1 ran at --jobs 1; the plan says 2');
+    const plainPlan = createFreeCiPlan(files, 1, durations, 'revision-a');
+    expect(() => verifyFreeCiResults(plainPlan, [{ ...k1, planId: plainPlan.id }])).not.toThrow();
+  });
+});
+
 describe('k = 1 golden: PR 2 changes nothing in CI', () => {
   test('one child over the whole planned shard with the same wall, one retry pass, and the same result keys', async () => {
     const h = harness(files);
@@ -160,7 +206,8 @@ describe('k > 1: merge, rejection and one retry pass per CI shard', () => {
       summary: { testsRan: 16, filesRan: 8, sawTerminalSummary: true } });
     expect(result.subShards!.map(record => record.status)).toEqual(['passed', 'passed', 'passed', 'passed']);
     expect(h.retries).toHaveLength(1);
-    expect(() => verifyFreeCiResults(h.plan, [result])).not.toThrow();
+    expect(() => verifyFreeCiResults({ ...h.plan, shards: [{ ...h.shard, jobs: 3 }] }, [result])).not.toThrow();
+    expect(() => verifyFreeCiResults(h.plan, [result])).toThrow('CI shard 1 ran at --jobs 3; the plan says 1');
   });
 
   test('failures from every sub-shard are collected first, so k never multiplies the five-file retry cap', async () => {
@@ -263,7 +310,7 @@ describe('k > 1: merge, rejection and one retry pass per CI shard', () => {
   });
 
   test('--ci-verify rejects tampered sub-shard records', () => {
-    const plan = createFreeCiPlan(files, 1, durations, 'revision-a');
+    const plan = createFreeCiPlan(files, 1, durations, 'revision-a', 2);
     const shard = plan.shards[0];
     const assignments = assignSubShards(plan.id, shard, 2, () => false, packFiles => [packFiles.slice(0, 3), packFiles.slice(3)]);
     const merged = mergeSubShardOutcomes(shard, assignments.map(assignment => ({ assignment, outcome: passed(assignment.files) })), 10);
@@ -393,6 +440,50 @@ describe('per-file test and expect() counts from bun JUnit', () => {
       expect(stream(serialLogs[0])).toEqual(stream(path.join(root, 'bare.log')));
       for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow();
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }, 60_000);
+
+  // Value: protects=the Trunk Flaky Tests feed (GST-1859): --junit-dir keeps every child's bun JUnit report, failures included, without touching verdicts, counts or the stream; fails_when=the report is dropped with the sandbox, a child overwrites another's file, a retry-style child (no testCounts) gains counts, a failing write changes the outcome, or --junit-dir is accepted outside --ci-run; seam=scripts/test-free-shards.ts runFreeShard; no_claim=what Trunk does with the files
+  test('--junit-dir keeps each real child\'s JUnit report, failures included, and changes no verdict', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-shard-junit-')));
+    const errors = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const fixtures: Record<string, string> = {
+        't/pass.test.ts': "import { test, expect } from 'bun:test';\ntest('p1', () => { expect(1).toBe(1); });\n",
+        't/fail.test.ts': "import { test, expect } from 'bun:test';\ntest('f1', () => { expect(1).toBe(2); });\n",
+      };
+      for (const [file, body] of Object.entries(fixtures)) {
+        fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+        fs.writeFileSync(path.join(root, file), body);
+      }
+      const junitDir = path.join(root, 'junit');
+      const run = (runFiles: string[], n: number, extra: Parameters<typeof runFreeShard>[3]) =>
+        runFreeShard(runFiles, n, 3, { rootDir: root, quiet: true, log: () => {}, logFilePath: path.join(root, `stream-${n}.log`), ...extra });
+      const counted = await run(['t/pass.test.ts'], 1, { testCounts: true, junitDir });
+      const retryLike = await run(['t/fail.test.ts'], 2, { junitDir });
+      const bare = await run(['t/fail.test.ts'], 3, {});
+      expect(counted.status).toBe('passed');
+      expect(counted.counts?.complete).toBe(true);
+      expect(retryLike.counts).toBeUndefined();
+      expect([retryLike.status, retryLike.failingFiles]).toEqual([bare.status, bare.failingFiles]);
+      const kept = fs.readdirSync(junitDir).sort();
+      expect(kept).toHaveLength(2);
+      expect(kept[0]).toMatch(/^junit-1-of-3-[0-9a-f-]{36}\.xml$/);
+      expect(kept[1]).toMatch(/^junit-2-of-3-[0-9a-f-]{36}\.xml$/);
+      expect(fs.readFileSync(path.join(junitDir, kept[0]), 'utf8')).toContain('name="p1"');
+      expect(fs.readFileSync(path.join(junitDir, kept[1]), 'utf8')).toMatch(/name="f1"[\s\S]*<failure/);
+      const blocked = path.join(root, 'not-a-dir');
+      fs.writeFileSync(blocked, '');
+      const lines: string[] = [];
+      const unwritable = await runFreeShard(['t/pass.test.ts'], 1, 1, { rootDir: root, quiet: true, log: line => lines.push(line), logFilePath: path.join(root, 'blocked.log'), testCounts: true, junitDir: blocked });
+      expect([unwritable.status, unwritable.counts?.complete]).toEqual(['passed', true]);
+      expect(lines.some(line => line.includes('could not keep its JUnit report') && line.includes('the verdict is unchanged'))).toBe(true);
+      const base = ['--ci-run', 'plan.json', '--shard', '1', '--result', 'r.json'];
+      expect(parseCliOptions([...base, '--junit-dir', 'junit']).junitDir).toBe('junit');
+      expect('junitDir' in parseCliOptions(base)).toBe(false);
+      expect(() => parseCliOptions(['--junit-dir', 'junit'])).toThrow('--junit-dir applies only to --ci-run or --quick');
+      expect(parseCliOptions(['--quick', '--junit-dir', 'junit']).junitDir).toBe('junit');
+      expect(() => parseCliOptions([...base, '--junit-dir'])).toThrow('Missing path for --junit-dir');
+    } finally { errors.mockRestore(); fs.rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
 
   test('a hung sub-shard is killed at its wall while its sibling finishes, and no child outlives the parent', async () => {

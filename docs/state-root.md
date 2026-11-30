@@ -105,7 +105,9 @@ lives in `projects/<slug>/`. `bin/gstack-slug` picks the slug from the git
 - Without a remote, the project root's directory name is used.
 
 A bucket can also hold a user-owned `pregate.json` policy, for a repo that keeps
-`.gstack/` out of git (see [pregate v1](pregate.md#pregate-v1)).
+`.gstack/` out of git (see [pregate v1](pregate.md#pregate-v1)), and
+`pregate/runs/<run id>/`, the scratch each pregate run writes (lane and guard
+logs, the remote gate's file list); old runs are pruned when a new one starts.
 
 The first slug gstack resolves in a directory sticks (it is cached under
 `slug-cache/`), so a project keeps its bucket when it adds a remote later.
@@ -172,7 +174,7 @@ clones that repo on its own.
 
 Checkpoints, learnings, decisions, the timeline and design docs follow the
 marker. Records that belong to one repository never do: pregate policy and run
-scratch, approvals, `/verify` results, the per-branch review log, the `/ship`
+scratch, approvals, `/build-check` results, the per-branch review log, the `/gstack-ship`
 spend-cap pointer, the cached solo or collaborative repo mode and the Greptile
 early-push answer stay
 under the slug the repository has without a marker (`gstack-slug --get

@@ -6,6 +6,8 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { finishPlanLine } from '../lib/plan-record';
+import { RESULT_CODES } from '../lib/result-codes';
 import { BUMP_NEVER_KEY_VERSION } from '../lib/ship-policy';
 import { lineOf, RELEASE, shipFixture, type ShipFx } from './helpers/ship-bin-fixture';
 
@@ -172,6 +174,43 @@ describe('finish (Steps 15-16)', () => {
     expect(f.git('ls-remote', '--heads', 'origin', 'feat').stdout).toBe('');
   });
 
+  // Value: protects=finish verifies the pregate against the base it ships to, so a record taken against another base reruns instead of passing;
+  //   fails_when=finish runs gstack-pregate verify with no base and a record cleared under a stacked base passes after a retarget (GST-3493);
+  //   why_new=GST-3493; seam=gstack-pregate verify --base; no_claim=the rerun's own verdict
+  test('finish reruns the pregate when its record was taken against another base', () => {
+    const f = fx();
+    const reviewed = wtree(f);
+    expect(f.run(RELEASE, ['version', '--base', 'main', '--bump', 'micro']).status).toBe(0);
+    const args = ['finish', '--base', 'main', '--reviewed-tree', reviewed, '--docs-post', snapshot(f), '--lane', LANE];
+    expect(f.run(RELEASE, args).status).toBe(0);
+    expect(lineOf(f.run(RELEASE, args).stdout, 'PREGATE')).toBe('PREGATE: verify ok on the stamped tree');
+    const out = path.join(f.work, '.gstack/tmp/pregate.json');
+    const record = JSON.parse(fs.readFileSync(out, 'utf8'));
+    fs.writeFileSync(out, JSON.stringify({ ...record, base: record.base.replace(/^origin\/main@/, 'origin/stack@') }));
+    expect(lineOf(f.run(RELEASE, args).stdout, 'PREGATE')).toMatch(/\(rerun on the stamped tree\)$/);
+  });
+
+  // Value: protects=finish --plan resolves the brief's Plan line before any stage: require + Plan: required stops with no commit; a resolvable line prints PLAN: first; fails_when=finishPlan runs after the stages, its stop is dropped, or the line is not first; why_new=plan-record.test.ts covers the helper only; seam=none; no_claim=approved-row resolution (exempt line used)
+  test('finish --plan: under GSTACK_PLAN_RECORD=require "Plan: required" stops before any stage; a resolvable line under warn prints PLAN: first', () => {
+    const f = fx();
+    const reviewed = wtree(f);
+    expect(f.run(RELEASE, ['version', '--base', 'main', '--bump', 'micro']).status).toBe(0);
+    const post = snapshot(f);
+    const args = ['finish', '--base', 'main', '--reviewed-tree', reviewed, '--docs-post', post, '--lane', LANE];
+    const head = f.git('rev-parse', 'HEAD').stdout.trim();
+    const stop = f.run(RELEASE, [...args, '--plan', 'Plan: required'], { GSTACK_PLAN_RECORD: 'require' });
+    expect(stop.status).toBe(3);
+    expect(stop.stdout).toMatch(/^PLAN: refused .*\(PLAN_NOT_APPROVED\)/m);
+    expect(stop.stdout).toMatch(/^STOP: .*\(PLAN_NOT_APPROVED\); fix: /m);
+    expect(stop.stdout).not.toContain('COMMIT:');
+    expect(f.git('rev-parse', 'HEAD').stdout.trim()).toBe(head);
+    const ok = f.run(RELEASE, [...args, '--plan', 'exempt: bug fix'], { GSTACK_PLAN_RECORD: 'warn' });
+    expect(ok.stdout.split('\n')[0]).toBe('PLAN: exempt bug fix');
+    expect(ok.stdout).toMatch(/^COMMIT: /m);
+    expect(ok.status).toBe(0);
+    expect(finishPlanLine(f.work, f.git('branch', '--show-current').stdout.trim(), f.git('rev-parse', 'HEAD').stdout.trim())).toBe('Plan: exempt: bug fix');
+  });
+
   // Value: protects=under changelog_fragments the branch's own fragment is release metadata: version writes nothing and names it in NEXT, finish commits it as the release commit and the route counts it as metadata, and another fragment is still a feature file; fails_when=finish stops on changelog.d/<slug>.md or routes it to re-review (/ship #3648 fix-check 4, CRITICAL);
   //   why_new=releasePaths predates changelog_fragments (#3654); seam=gstack-ship-policy show-effective, gstack-wtree; no_claim=the merge step's fold
   test('under changelog_fragments the branch fragment is release metadata and Step 12 names it', () => {
@@ -242,7 +281,7 @@ describe('finish (Steps 15-16)', () => {
 });
 
 describe('push (Step 17)', () => {
-  // Value: protects=push refuses a branch other than Step 1's saved one, waits for the one-time guard offer, refuses open gate findings on a ready PR without approval, then pushes once and reports ALREADY_PUSHED after; fails_when=it pushes past an unanswered offer or a ready PR with open gate findings, or pushes twice;
+  // Value: protects=push refuses a branch other than Step 1's saved one, waits for the one-time guard offer, refuses open gate findings on a ready PR without approval, then pushes once and reports already_pushed after; fails_when=it pushes past an unanswered offer or a ready PR with open gate findings, or pushes twice;
   //   why_new=moved from Step 17's idempotency block; seam=gstack-config, gh, git ls-remote, gstack-pregate sealed; no_claim=the guard block's hook install
   test('an unanswered guard offer stops; open gate findings on a ready PR stop; then it pushes once', () => {
     const f = fx();
@@ -261,8 +300,8 @@ describe('push (Step 17)', () => {
     expect(gate.stdout).toContain('STOP: 2 open gate finding(s) and ready PR #12');
     const pushed = f.run(RELEASE, ['push', '--branch', 'feat']);
     expect(pushed.status).toBe(0);
-    expect(lineOf(pushed.stdout, 'PUSH')).toMatch(/^PUSH: pushed [0-9a-f]{12} to origin\/feat$/);
-    expect(lineOf(f.run(RELEASE, ['push', '--branch', 'feat']).stdout, 'PUSH')).toMatch(/^PUSH: ALREADY_PUSHED /);
+    expect(lineOf(pushed.stdout, 'PUSH')).toMatch(/^PUSH: pushed remote=origin ref=feat head=[0-9a-f]{40}$/);
+    expect(lineOf(f.run(RELEASE, ['push', '--branch', 'feat']).stdout, 'PUSH')).toMatch(/^PUSH: already_pushed remote=origin ref=feat head=[0-9a-f]{40}$/);
   });
 
   // Value: protects=an unattended push defers the one-time guard offer instead of stopping, and leaves the offer open for the next interactive session (no marker, no hook); fails_when=unattended push stops on the offer (replays 8G #34, 8G #36 and 9G each spent calls on it), writes .redact-prepush-prompted, or installs a hook;
@@ -272,7 +311,7 @@ describe('push (Step 17)', () => {
     const r = f.run(RELEASE, ['push', '--branch', 'feat'], { GSTACK_SESSION_KIND: 'unattended' });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(lineOf(r.stdout, 'REDACT_PREPUSH')).toBe('REDACT_PREPUSH: false prompted=no deferred=unattended');
-    expect(lineOf(r.stdout, 'PUSH')).toMatch(/^PUSH: pushed [0-9a-f]{12} to origin\/feat$/);
+    expect(lineOf(r.stdout, 'PUSH')).toMatch(/^PUSH: pushed remote=origin ref=feat head=[0-9a-f]{40}$/);
     expect(fs.existsSync(path.join(f.state, '.redact-prepush-prompted'))).toBe(false);
     expect(fs.existsSync(path.join(f.work, '.git', 'hooks', 'pre-push'))).toBe(false);
   });
@@ -291,6 +330,118 @@ describe('push (Step 17)', () => {
     expect(r.stdout).toContain('STOP: non-fast-forward');
     expect(r.stdout).toContain('never force-push');
   });
+
+  // Value: protects=a push the remote refuses (GitHub's GH007 email privacy block, a protected branch) stops with the remote's own reason and what to change, never the fetch-and-merge route, and keeps PUSH_REJECTED;
+  //   fails_when=any output holding "rejected" is read as a non-fast-forward and sends the user into a merge and a rerun of Steps 5-16 (#4738); seam=git push against a bare origin whose pre-receive hook declines; no_claim=GitHub's exact wording beyond the GH007 code
+  test('a remote refusal stops with its reason, and GH007 says to use the no-reply email, not to merge (#4738)', () => {
+    const f = fx();
+    const hook = path.join(f.origin, 'hooks', 'pre-receive');
+    const decline = (lines: string[]) => fs.writeFileSync(hook, `#!/bin/sh\n${lines.map(l => `echo '${l}' >&2`).join('\n')}\nexit 1\n`, { mode: 0o755 });
+    decline(['error: GH007: Your push would publish a private email address.', 'You can make your email public or disable this protection by visiting:', 'https://github.com/settings/emails']);
+    const gh007 = f.run(RELEASE, ['push', '--branch', 'feat'], { GSTACK_SESSION_KIND: 'unattended' });
+    expect(gh007.status, gh007.stdout + gh007.stderr).toBe(3);
+    expect(gh007.stdout).toContain('GH007');
+    expect(gh007.stdout).toContain('user.email');
+    expect(gh007.stdout).toContain('noreply');
+    expect(gh007.stdout).not.toContain('non-fast-forward');
+    expect(gh007.stdout).not.toContain('merge the remote');
+    expect(lineOf(gh007.stdout, 'PUSH')).toBe('PUSH: failed reason=PUSH_REJECTED');
+    f.git('branch', '-m', 'fix-non-fast-forward-GH007');
+    decline(['Trace: 0123abcd', 'error: GH006: Protected branch update failed for refs/heads/fix-non-fast-forward-GH007.']);
+    const protectedBranch = f.run(RELEASE, ['push', '--branch', 'fix-non-fast-forward-GH007'], { GSTACK_SESSION_KIND: 'unattended' });
+    expect(protectedBranch.status).toBe(3);
+    expect(protectedBranch.stdout).toContain('the remote refused the push (GH006: Protected branch update failed');
+    expect(protectedBranch.stdout).not.toContain('merge the remote');
+    expect(protectedBranch.stdout).not.toContain('noreply');
+    expect(lineOf(protectedBranch.stdout, 'PUSH')).toBe('PUSH: failed reason=PUSH_REJECTED');
+    const token = `ghp_${'a'.repeat(36)}`;
+    decline([`error: GH013: Push cannot contain secrets: ${token}`]);
+    const secret = f.run(RELEASE, ['push', '--branch', 'fix-non-fast-forward-GH007'], { GSTACK_SESSION_KIND: 'unattended' });
+    expect(secret.stdout).toContain('the remote refused the push (GH013: Push cannot contain secrets');
+    expect(secret.stdout).not.toContain(token);
+    decline(['nope']);
+    const plain = f.run(RELEASE, ['push', '--branch', 'fix-non-fast-forward-GH007'], { GSTACK_SESSION_KIND: 'unattended' });
+    expect(plain.stdout).toContain('the remote refused the push (pre-receive hook declined)');
+    expect(lineOf(plain.stdout, 'PUSH')).toBe('PUSH: failed reason=PUSH_REJECTED');
+    expect(f.git('ls-remote', '--heads', 'origin').stdout.trim()).not.toContain('fix-non-fast-forward');
+  });
+
+  // Value: protects=a never-pushed branch whose name breaks the repo's plain-words policy stops before the push, and a plain name pushes; fails_when=a coded or jargon branch name reaches origin, or a plain one is refused;
+  //   why_new=plain public record (docs/ship-policy.md#plain-titles); seam=.gstack/plain-titles.json, git ls-remote; no_claim=branches already on origin
+  test('a never-pushed branch name with a tracker code or coined term in its front stops; a plain name pushes', () => {
+    const f = fx();
+    f.write({ '.gstack/plain-titles.json': JSON.stringify({ codes: ['\\bGST-\\d+\\b'], terms: ['pregate'], allow: [], since: '2026-11-08', exempt_branch_prefixes: ['release/'] }) });
+    f.commit('policy');
+    f.git('branch', '-m', 'gst-1825-pregate-fix');
+    const r = f.run(RELEASE, ['push', '--branch', 'gst-1825-pregate-fix'], { GSTACK_SESSION_KIND: 'unattended' });
+    expect(r.status, r.stdout + r.stderr).toBe(3);
+    expect(lineOf(r.stdout, 'BRANCH')).toContain('BRANCH: refused');
+    expect(r.stdout).toContain('is not plain words');
+    f.git('branch', '-m', 'faster-checks-gst-1825');
+    const ok = f.run(RELEASE, ['push', '--branch', 'faster-checks-gst-1825'], { GSTACK_SESSION_KIND: 'unattended' });
+    expect(ok.status, ok.stdout + ok.stderr).toBe(0);
+    expect(lineOf(ok.stdout, 'PUSH')).toMatch(/^PUSH: pushed remote=origin ref=faster-checks-gst-1825 head=[0-9a-f]{40}$/);
+  });
+});
+
+describe('push: one stable PUSH line outside tools can match (GST-3053)', () => {
+  // Value: protects=every push run ends with exactly one PUSH: line, pushed or already_pushed with remote, branch and full head, or failed with a registered reason code, so a probe or report can tell that /ship pushed without seeing a git push call;
+  //   fails_when=a push prints no line, two lines, a short sha, or a reason code with no troubleshooting row; why_new=harness-evals#487 graded 48 real /ship pushes as no push; seam=git push and ls-remote against the fixture's bare origin; no_claim=hosted remotes
+  const UNATTENDED = { GSTACK_SESSION_KIND: 'unattended' };
+  const pushLines = (out: string) => out.split('\n').filter(l => l.startsWith('PUSH: '));
+  const last = (out: string) => out.trimEnd().split('\n').pop();
+  const remoteHead = (f: ShipFx) => f.git('ls-remote', '--heads', 'origin', 'refs/heads/feat').stdout.split(/\s/)[0];
+  const failed = (out: string, code: string) => {
+    expect(Object.keys(RESULT_CODES)).toContain(code);
+    expect(pushLines(out)).toEqual([`PUSH: failed reason=${code}`]);
+    expect(last(out)).toBe(`PUSH: failed reason=${code}`);
+  };
+
+  test('a push ends with PUSH: pushed naming the remote, the branch and the full head', () => {
+    const f = fx();
+    const head = f.git('rev-parse', 'HEAD').stdout.trim();
+    const r = f.run(RELEASE, ['push', '--branch', 'feat'], UNATTENDED);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(pushLines(r.stdout)).toEqual([`PUSH: pushed remote=origin ref=feat head=${head}`]);
+    expect(last(r.stdout)).toBe(`PUSH: pushed remote=origin ref=feat head=${head}`);
+    expect(remoteHead(f)).toBe(head);
+  });
+
+  test('a rerun at the pushed head ends with PUSH: already_pushed and pushes nothing new', () => {
+    const f = fx();
+    const head = f.git('rev-parse', 'HEAD').stdout.trim();
+    expect(f.run(RELEASE, ['push', '--branch', 'feat'], UNATTENDED).status).toBe(0);
+    const again = f.run(RELEASE, ['push', '--branch', 'feat'], UNATTENDED);
+    expect(again.status, again.stdout + again.stderr).toBe(0);
+    expect(pushLines(again.stdout)).toEqual([`PUSH: already_pushed remote=origin ref=feat head=${head}`]);
+    expect(last(again.stdout)).toBe(`PUSH: already_pushed remote=origin ref=feat head=${head}`);
+    expect(remoteHead(f)).toBe(head);
+  });
+
+  test('a refused, rejected or failed push ends with PUSH: failed and its reason code, with the exit status unchanged', () => {
+    const f = fx();
+    const usage = f.run(RELEASE, ['push']);
+    expect(usage.status).toBe(2);
+    failed(usage.stderr, 'PUSH_REFUSED');
+    const moved = f.run(RELEASE, ['push', '--branch', 'other'], UNATTENDED);
+    expect(moved.status).toBe(3);
+    failed(moved.stdout, 'PUSH_REFUSED');
+    expect(remoteHead(f)).toBe('');
+    fs.writeFileSync(path.join(f.work, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const hooked = f.run(RELEASE, ['push', '--branch', 'feat'], UNATTENDED);
+    expect(hooked.status).toBe(3);
+    expect(hooked.stdout).toContain('STOP: push failed');
+    failed(hooked.stdout, 'PUSH_GIT_FAILED');
+    expect(remoteHead(f)).toBe('');
+    fs.rmSync(path.join(f.work, '.git', 'hooks', 'pre-push'));
+    expect(f.run(RELEASE, ['push', '--branch', 'feat'], UNATTENDED).status).toBe(0);
+    f.git('reset', '-q', '--hard', 'HEAD~1');
+    f.write({ 'src/z.ts': 'export const z = 1;\n' }); f.commit('diverge');
+    const rejected = f.run(RELEASE, ['push', '--branch', 'feat'], UNATTENDED);
+    expect(rejected.status).toBe(3);
+    expect(rejected.stdout).toContain('STOP: non-fast-forward');
+    failed(rejected.stdout, 'PUSH_REJECTED');
+  });
 });
 
 describe('gstack-ship-release push: branch names', () => {
@@ -308,6 +459,38 @@ describe('gstack-ship-release push: branch names', () => {
   });
 });
 
+describe('GST-1031: a non-behavioral harness re-pin after review is release metadata', () => {
+  // Value: protects=a scripts/harness-pins/<path>.json edit after review that only records changed harness files as non-behavioral at the same
+  //   version routes as metadata, so a clean round 2 is not sent back through 5-11.5, while a version bump, a pattern change or an entry
+  //   without its reason stays behavior; fails_when=the re-pin stops finish, or a bump or bare re-pin routes as metadata;
+  //   why_new=GSTA-150 GST-1027 (icm_01M6ERWWBZ3VWXZY07F2W5ZSFB); seam=route; no_claim=that the recorded reason is true
+  const PIN = 'scripts/harness-pins/test/helpers/x.ts.json';
+  const pin = (version: number, entry: Record<string, unknown>, patterns = ['test/helpers/x.ts']) => ({
+    'scripts/harness-version.json': JSON.stringify({ version, patterns }) + '\n',
+    [PIN]: JSON.stringify(entry) + '\n',
+  });
+  const finish = (after: Record<string, string>) => {
+    const f = fx();
+    f.write(pin(6, { blob: 'a'.repeat(40), since: 6 })); f.commit('pin');
+    const reviewed = wtree(f);
+    const post = snapshot(f);
+    f.write(after); f.commit('re-pin');
+    return f.run(RELEASE, ['finish', '--base', 'main', '--reviewed-tree', reviewed, '--docs-post', post, '--lane', LANE]).stdout;
+  };
+  test('a non-behavioral re-pin is metadata; a bump, a pattern change or an entry without its reason is behavior', () => {
+    const repin = finish(pin(6, { blob: 'b'.repeat(40), since: 6, nonBehavioral: 'comment-only edit: no verdict can change' }));
+    expect(lineOf(repin, 'ROUTE')).toMatch(/behavior=0 docs=0 metadata=1/);
+    expect(repin).not.toContain('STOP: behavior');
+    expect(finish(pin(7, { blob: 'b'.repeat(40), since: 7 }))).toContain(`STOP: behavior, tests or build inputs changed since review (${PIN},scripts/harness-version.json)`);
+    expect(finish(pin(6, { blob: 'b'.repeat(40), since: 6 }))).toContain(`STOP: behavior, tests or build inputs changed since review (${PIN})`);
+    expect(finish(pin(6, { blob: 'b'.repeat(40), since: 6, nonBehavioral: 'comment-only edit: no verdict can change' }, ['test/helpers/**']))).toContain(`STOP: behavior, tests or build inputs changed since review (${PIN},scripts/harness-version.json)`);
+  });
+  test('the manifest regaining a files table is behavior', () => {
+    const f = { 'scripts/harness-version.json': JSON.stringify({ version: 6, patterns: ['test/helpers/x.ts'], files: {} }) + '\n' };
+    expect(finish(f)).toContain('STOP: behavior, tests or build inputs changed since review (scripts/harness-version.json)');
+  });
+});
+
 describe('GSTA-167 part 4a: the post-review route stays path-only', () => {
   // Value: protects=F1/F2, a data file edited after review sends the ship back through review even when no code names it,
   //   because the route never applies the data rule; fails_when=a JSON edit after review takes the docs-rechecked route; seam=classifyPath
@@ -318,5 +501,101 @@ describe('GSTA-167 part 4a: the post-review route stays path-only', () => {
     f.write({ 'wiki/post/data.json': '{"a": 1}\n' }); f.commit('late data');
     const r = f.run(RELEASE, ['finish', '--base', 'main', '--reviewed-tree', reviewed, '--docs-post', post, '--lane', LANE]);
     expect(r.stdout).toContain('STOP: behavior, tests or build inputs changed since review (wiki/post/data.json)');
+  });
+});
+
+describe('push: the pre-push housekeeping guards (GST-1138)', () => {
+  // Value: protects=push runs gstack-pregate --stage guards before every push and stops on a failing guard with its fix, pushing nothing;
+  //   a pass recorded at HEAD's exact tree is reused instead of rerun; fails_when=a housekeeping red reaches CI, a failed guard still pushes,
+  //   or a guard reruns on a tree it already passed; why_new=gbrain 64 of 93 red heads were housekeeping (FOUN-64), #3908's context-budget red;
+  //   seam=gstack-pregate --stage guards; no_claim=CI's own verdict
+  const policy = (command: string) => JSON.stringify({ guards: [{ id: 'housekeeping', when: ['src/**'], command, fix: 'regenerate the golden' }] }) + '\n';
+  const ready = (f: ShipFx) => { fs.mkdirSync(f.state, { recursive: true }); fs.writeFileSync(path.join(f.state, '.redact-prepush-prompted'), ''); };
+  const pushedHead = (f: ShipFx) => f.git('ls-remote', '--heads', 'origin', 'refs/heads/feat').stdout.trim();
+
+  test('a failing guard stops the push with its fix and nothing is pushed', () => {
+    const f = fx({ '.gstack/pregate.json': policy('echo golden is stale; exit 4') });
+    ready(f);
+    const r = f.run(RELEASE, ['push', '--branch', 'feat']);
+    expect(r.status).toBe(3);
+    expect(lineOf(r.stdout, 'GUARDS')).toMatch(/^GUARDS: fail .*housekeeping/);
+    expect(r.stdout).toContain('STOP: the pre-push guards did not pass');
+    expect(r.stdout).toContain('regenerate the golden');
+    expect(pushedHead(f)).toBe('');
+  });
+
+  test('a passing guard pushes; the next push at the same tree reuses the pass instead of rerunning it', () => {
+    const f = fx({ '.gstack/pregate.json': policy('echo ran >> ../guard-runs') });
+    ready(f);
+    const first = f.run(RELEASE, ['push', '--branch', 'feat']);
+    expect(first.status, first.stdout + first.stderr).toBe(0);
+    expect(lineOf(first.stdout, 'GUARDS')).toMatch(/^GUARDS: pass .*1 guard\(s\) passed: housekeeping/);
+    expect(lineOf(first.stdout, 'PUSH')).toMatch(/^PUSH: pushed /);
+    const again = f.run(RELEASE, ['push', '--branch', 'feat']);
+    expect(lineOf(again.stdout, 'GUARDS')).toMatch(/^GUARDS: pass \(reused from pregate-guards\.json at tree [0-9a-f]{12}: /);
+    expect(fs.readFileSync(path.join(f.root, 'guard-runs'), 'utf8')).toBe('ran\n');
+    f.write({ 'src/c.ts': 'export const c = 3;\n' }); f.commit('more');
+    expect(lineOf(f.run(RELEASE, ['push', '--branch', 'feat']).stdout, 'GUARDS')).not.toContain('reused');
+    expect(fs.readFileSync(path.join(f.root, 'guard-runs'), 'utf8')).toBe('ran\nran\n');
+  });
+
+  test('an uncommitted or untracked file the guards saw stops the push: the verdict must describe the pushed tree', () => {
+    const f = fx({ '.gstack/pregate.json': policy('test -f src/needed.ts') });
+    ready(f);
+    f.write({ 'src/needed.ts': 'export const n = 1;\n' });
+    const r = f.run(RELEASE, ['push', '--branch', 'feat']);
+    expect(r.status).toBe(3);
+    expect(lineOf(r.stdout, 'GUARDS')).toContain('not certified');
+    expect(r.stdout).toContain('STOP: the working tree differs from HEAD');
+    expect(pushedHead(f)).toBe('');
+  });
+
+  test('a base that exists on origin but is not fetched, a mistyped --base, a dangling origin/HEAD and an unreadable policy stop the push', () => {
+    const f = fx({ '.gstack/pregate.json': policy('exit 4') });
+    ready(f);
+    f.git('update-ref', '-d', 'refs/remotes/origin/main');
+    const unfetched = f.run(RELEASE, ['push', '--branch', 'feat']);
+    expect(unfetched.status).toBe(3);
+    expect(lineOf(unfetched.stdout, 'GUARDS')).toMatch(/^GUARDS: refused POLICY_SOURCE_UNAVAILABLE/);
+    expect(unfetched.stdout).toContain('STOP: the pre-push guards could not run');
+    f.git('fetch', '-q', 'origin', 'main:refs/remotes/origin/main');
+    const typo = f.run(RELEASE, ['push', '--branch', 'feat', '--base', 'mian']);
+    expect(typo.status).toBe(3);
+    expect(lineOf(typo.stdout, 'GUARDS')).toMatch(/^GUARDS: refused /);
+    f.git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/retired-default');
+    const dangling = f.run(RELEASE, ['push', '--branch', 'feat']);
+    expect(dangling.status).toBe(3);
+    expect(lineOf(dangling.stdout, 'GUARDS')).toMatch(/^GUARDS: refused /);
+    expect(pushedHead(f)).toBe('');
+    const broken = fx({ '.gstack/pregate.json': '{not json\n' });
+    ready(broken);
+    const refused = broken.run(RELEASE, ['push', '--branch', 'feat']);
+    expect(refused.status).toBe(3);
+    expect(lineOf(refused.stdout, 'GUARDS')).toMatch(/^GUARDS: refused /);
+  });
+
+  test("finish's preflight record is reused only at HEAD's tree with passing regen and guards rows", () => {
+    const f = fx({ '.gstack/pregate.json': policy('echo ran >> ../guard-runs') });
+    ready(f);
+    const tree = f.git('rev-parse', 'HEAD^{tree}').stdout.trim();
+    const record = (at: string, guards: string) => JSON.stringify({ tree: at, checks: [{ id: 'regen', status: 'pass' }, { id: 'guards', status: guards }] });
+    const finishRecord = path.join(f.work, '.git', 'gstack', 'pregate-finish-preflight.json');
+    fs.mkdirSync(path.dirname(finishRecord), { recursive: true });
+    const runs = () => (fs.existsSync(path.join(f.root, 'guard-runs')) ? fs.readFileSync(path.join(f.root, 'guard-runs'), 'utf8') : '');
+    for (const [at, guards] of [[tree, 'fail'], ['0'.repeat(40), 'pass']]) {
+      fs.rmSync(path.join(f.work, '.git', 'gstack', 'pregate-guards.json'), { force: true });
+      fs.writeFileSync(finishRecord, record(at, guards));
+      fs.rmSync(path.join(f.root, 'guard-runs'), { force: true });
+      expect(lineOf(f.run(RELEASE, ['push', '--branch', 'feat']).stdout, 'GUARDS')).not.toContain('reused');
+      expect(runs()).toBe('ran\n');
+      f.git('push', '-q', 'origin', '--delete', 'feat');
+    }
+    fs.rmSync(path.join(f.work, '.git', 'gstack', 'pregate-guards.json'), { force: true });
+    fs.writeFileSync(finishRecord, record(tree, 'pass'));
+    fs.rmSync(path.join(f.root, 'guard-runs'), { force: true });
+    const reused = f.run(RELEASE, ['push', '--branch', 'feat']);
+    expect(lineOf(reused.stdout, 'GUARDS')).toMatch(/^GUARDS: pass \(reused from pregate-finish-preflight\.json at tree /);
+    expect(runs()).toBe('');
+    expect(lineOf(reused.stdout, 'PUSH')).toMatch(/^PUSH: pushed /);
   });
 });

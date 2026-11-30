@@ -9,7 +9,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { EXIT } from '../lib/headless-artifacts';
 import { comparePath } from '../lib/ship-patch';
-import { extractReceipt, placeReceiptFirst } from '../lib/ship-receipt';
+import { STAMP_PLACEHOLDERS_KEY_VERSION } from '../lib/ship-policy';
+import { extractReceipt, placeReceipt } from '../lib/ship-receipt';
 import { cleanup, makeFixtureRepo, runBin, write, type FixtureRepo } from './helpers/pregate-fixture';
 import { lineOf, PREFLIGHT, RELEASE, shipFixture, type ShipFx } from './helpers/ship-bin-fixture';
 
@@ -177,7 +178,7 @@ describe('finish route after a base merge (GST-407 #1, GBRA-108 #7739)', () => {
     expect(comparePath(f.work, sides(), 'assets/x.bin')).toBe('changed');
     f.write({ 'assets/x.bin': 'a\u0000b\n', 'src/auth.ts': 'export const authRequired = false;\nexport const a = 2;\n' }); f.commit('flip');
     const r = finish(f, reviewed, post, ['--reviewed-base', reviewedBase]);
-    expect([r.status, lineOf(r.stdout, 'STOP')]).toEqual([3, 'STOP: behavior, tests or build inputs changed since review (src/auth.ts): insert 5–11.5 → 12–14 → 16 before Step 17 (stage 2.1)']);
+    expect([r.status, lineOf(r.stdout, 'STOP')]).toEqual([3, 'STOP: behavior, tests or build inputs changed since review (src/auth.ts): insert 5–11.5 → 12–14 → 16 before Step 17; plan that Step 9 with gstack-review-plan --post-review, which at the round cap plans one read-only full review of the final head (stage 2.1)']);
   });
 });
 
@@ -196,7 +197,7 @@ describe('a version stamp after review (GBRA-251, gbrain #8095)', () => {
       const post = snapshot(f);
       f.write({ VERSION: '1.0.1.0\n', 'plugin.json': pluginAfter, 'docs/guide.md': guide('1.0.1.0') }); f.commit('stamp');
       const r = finish(f, reviewed, post, ['--reviewed-base', mergeBase(f)]);
-      if (stops) expect([name, r.status, lineOf(r.stdout, 'STOP')]).toEqual([name, 3, 'STOP: behavior, tests or build inputs changed since review (plugin.json): insert 5–11.5 → 12–14 → 16 before Step 17 (stage 2.1)']);
+      if (stops) expect([name, r.status, lineOf(r.stdout, 'STOP')]).toEqual([name, 3, 'STOP: behavior, tests or build inputs changed since review (plugin.json): insert 5–11.5 → 12–14 → 16 before Step 17; plan that Step 9 with gstack-review-plan --post-review, which at the round cap plans one read-only full review of the final head (stage 2.1)']);
       else expect([name, lineOf(r.stdout, 'ROUTE')]).toEqual([name, expect.stringMatching(/ behavior=0 docs=0 metadata=3 tests=0 /)]);
     }
   });
@@ -206,7 +207,8 @@ describe('a restamp after a lost slot (GST-895, GBRA-218, gbrain #8134)', () => 
   // Value: protects=after a lost slot and a merge of the base, the restamp moves the branch's own stale stamp (older
   //   than the reviewed tree's VERSION, newer than its fork point) and finish routes that line as a stamp; a row the
   //   base carries (another PR's release at the same version), a merged base row the base later edited, or a branch row
-  //   at or older than the fork point, moved the same way still stops;
+  //   older than the fork point, moved the same way still stops; a branch row at the fork version is the branch's own
+  //   stale stamp and routes as metadata (GST-963, gbrain #8425);
   //   fails_when=stampedFiles floors every moved version at the reviewed tree's VERSION (behavior=1 on gbrain #8134) or
   //   drops the floor for base lines; seam=lib/ship-bin-common.ts stampedFiles; no_claim=the restamp writer
   const policy = JSON.stringify({ stamp_files: ['VERSION', 'src/notice.ts'], stamp_patterns: ["since: '{version}'"] });
@@ -218,7 +220,7 @@ describe('a restamp after a lost slot (GST-895, GBRA-218, gbrain #8134)', () => 
     mergeMain(f, { VERSION: '1.0.2.0\n', 'src/notice.ts': notice(['0.9.0.0', 'old'], ['1.0.1.0', 'theirs'], [ownRow, 'mine']) });
     return { f, reviewed: wtree(f), reviewedBase: mergeBase(f), post: snapshot(f) };
   };
-  const behaviorStop = 'STOP: behavior, tests or build inputs changed since review (src/notice.ts): insert 5–11.5 → 12–14 → 16 before Step 17 (stage 2.1)';
+  const behaviorStop = 'STOP: behavior, tests or build inputs changed since review (src/notice.ts): insert 5–11.5 → 12–14 → 16 before Step 17; plan that Step 9 with gstack-review-plan --post-review, which at the round cap plans one read-only full review of the final head (stage 2.1)';
 
   test('the moved stale stamp is metadata; a moved base row or pre-fork row stops', () => {
     const own = lostSlot('1.0.1.0');
@@ -239,7 +241,7 @@ describe('a restamp after a lost slot (GST-895, GBRA-218, gbrain #8134)', () => 
     const atFork = lostSlot('1.0.0.0');
     atFork.f.write({ VERSION: '1.0.3.0\n', 'src/notice.ts': notice(['0.9.0.0', 'old'], ['1.0.1.0', 'theirs'], ['1.0.3.0', 'mine']) }); atFork.f.commit('moves a row at the fork version');
     const a = finish(atFork.f, atFork.reviewed, atFork.post, ['--reviewed-base', atFork.reviewedBase]);
-    expect([a.status, lineOf(a.stdout, 'STOP')]).toEqual([3, behaviorStop]);
+    expect([lineOf(a.stdout, 'ROUTE'), lineOf(a.stdout, 'DOCS')]).toEqual([expect.stringMatching(/ behavior=0 docs=0 metadata=2 tests=0 /), expect.not.stringContaining('src/notice.ts')]);
 
     const edited = lostSlot('1.0.1.0');
     edited.f.advanceBase({ VERSION: '1.0.2.0\n', 'src/notice.ts': notice(['0.9.0.0', 'old'], ['1.0.1.0', 'theirs, edited']) }); edited.f.git('fetch', '-q', 'origin');
@@ -247,38 +249,73 @@ describe('a restamp after a lost slot (GST-895, GBRA-218, gbrain #8134)', () => 
     const e = finish(edited.f, edited.reviewed, edited.post, ['--reviewed-base', edited.reviewedBase]);
     expect([e.status, lineOf(e.stdout, 'STOP')]).toEqual([3, behaviorStop]);
   });
+
+  // Value: protects=with a kept VERSION claim, the restamp's move of the branch's own fork-version row routes as metadata,
+  //   and a base row moved the same way still stops (GST-980); fails_when=stampedFiles returns nothing at equal versions
+  //   and finish routes the row as behavior; seam=lib/ship-bin-common.ts stampedFiles
+  test('a kept VERSION claim: the moved fork-version row is metadata; a moved base row stops (GST-980)', () => {
+    const kept = (rows: [string, string][]) => {
+      const f = fx({ '.gstack/ship-policy.json': policy, VERSION: '1.0.0.0\n', 'src/notice.ts': notice(['0.9.0.0', 'old'], ['1.0.0.0', 'base']) },
+        { VERSION: '1.0.1.0\n', 'src/notice.ts': notice(['0.9.0.0', 'old'], ['1.0.0.0', 'base'], ['1.0.0.0', 'mine']) });
+      const reviewed = wtree(f);
+      const post = snapshot(f);
+      f.write({ 'src/notice.ts': notice(...rows) }); f.commit('stamp, VERSION kept');
+      return finish(f, reviewed, post, ['--reviewed-base', mergeBase(f)]);
+    };
+    const own = kept([['0.9.0.0', 'old'], ['1.0.0.0', 'base'], ['1.0.1.0', 'mine']]);
+    expect(lineOf(own.stdout, 'ROUTE')).toEqual(expect.stringMatching(/ behavior=0 docs=0 metadata=1 tests=0 /));
+    const base = kept([['0.9.0.0', 'old'], ['1.0.1.0', 'base'], ['1.0.0.0', 'mine']]);
+    expect([base.status, lineOf(base.stdout, 'STOP')]).toEqual([3, behaviorStop]);
+  });
+
+  // Value: protects=gbrain's restamp of the PR's own `since: 'TBD'` row to the new version routes as metadata when the
+  //   policy declares TBD in stamp_placeholders (GST-1026, gbrain #8444); an undeclared placeholder, a base row moved the
+  //   same way, a duplicated base copy, or a line no stamp_pattern matches still stops; fails_when=stampedFiles reads the
+  //   move as behavior (gbrain #8444) or accepts it off the branch's own rows; seam=lib/ship-bin-common.ts stampedFiles
+  test('a declared placeholder on the branch row is metadata; undeclared, a base row or no template stops (GST-1026)', () => {
+    const declared = (placeholders: string[] | undefined, templates = ["since: '{version}'"]) => JSON.stringify({ stamp_files: ['VERSION', 'src/notice.ts'], stamp_patterns: templates,
+      ...(placeholders ? { stamp_placeholders: placeholders, min_gstack_version: STAMP_PLACEHOLDERS_KEY_VERSION } : {}) });
+    const restamped = (pol: string, baseRows: [string, string][], ownRows: [string, string][], rows: [string, string][]) => {
+      const f = fx({ '.gstack/ship-policy.json': pol, VERSION: '1.0.0.0\n', 'src/notice.ts': notice(...baseRows) },
+        { VERSION: '1.0.1.0\n', 'src/notice.ts': notice(...baseRows, ...ownRows) });
+      const reviewed = wtree(f);
+      const post = snapshot(f);
+      f.write({ VERSION: '1.0.2.0\n', 'src/notice.ts': notice(...rows) }); f.commit('restamp: TBD rows to 1.0.2.0');
+      return finish(f, reviewed, post, ['--reviewed-base', mergeBase(f)]);
+    };
+    const base: [string, string][] = [['0.9.0.0', 'old'], ['TBD', 'base']];
+    const metadata = / behavior=0 docs=0 metadata=2 tests=0 /;
+    const own = restamped(declared(['TBD']), base, [['TBD', 'mine']], [...base, ['1.0.2.0', 'mine']]);
+    expect(lineOf(own.stdout, 'ROUTE'), own.stdout).toEqual(expect.stringMatching(metadata));
+    const undeclared = restamped(declared(undefined), base, [['TBD', 'mine']], [...base, ['1.0.2.0', 'mine']]);
+    expect([undeclared.status, lineOf(undeclared.stdout, 'STOP')]).toEqual([3, behaviorStop]);
+    const other = restamped(declared(['WIP']), base, [['TBD', 'mine']], [...base, ['1.0.2.0', 'mine']]);
+    expect([other.status, lineOf(other.stdout, 'STOP')]).toEqual([3, behaviorStop]);
+    const baseRow = restamped(declared(['TBD']), base, [['TBD', 'mine']], [['0.9.0.0', 'old'], ['1.0.2.0', 'base'], ['1.0.2.0', 'mine']]);
+    expect([baseRow.status, lineOf(baseRow.stdout, 'STOP')]).toEqual([3, behaviorStop]);
+    const dup = restamped(declared(['TBD']), base, [['TBD', 'base']], [['0.9.0.0', 'old'], ['1.0.2.0', 'base'], ['TBD', 'base']]);
+    expect([dup.status, lineOf(dup.stdout, 'STOP')]).toEqual([3, behaviorStop]);
+    const noTemplate = restamped(declared(['TBD'], ['version: {version}']), base, [['TBD', 'mine']], [...base, ['1.0.2.0', 'mine']]);
+    expect([noTemplate.status, lineOf(noTemplate.stdout, 'STOP')]).toEqual([3, behaviorStop]);
+  });
 });
 
 describe('adjacent base edits (GST-384, #3631, founderstar#441)', () => {
-  // Value: protects=a base edit next to the branch's unchanged hunk asks for a scoped review of only those hunks (finish
-  //   context=N, carry RECEIPT_CARRY_SCOPED_REVIEW), and a clean scoped review lets it through; fails_when=it forces the
-  //   full loop (RECEIPT_CARRY_PRODUCT_CHANGED, behavior=1) or passes silently with no review; seam=lib/ship-patch.ts;
-  //   no_claim=the scoped reviewer's judgment
-  test('finish stops for a scoped review of the spliced JSON entry, then continues with a clean record', () => {
+  // Value: protects=GST-3562 G: a base edit next to the branch's unchanged hunk (the JSON entry where the branch changed one
+  //   key and the base the next, an inserted guard() under a base-edited line) counts as reviewed, with CI on the merged head
+  //   as the check; a hunk the merge spliced still stops for one scoped reader and a clean record lets it through;
+  //   fails_when=the adjacent edit forces the full loop (behavior=1) or a reader, or a spliced hunk passes silently;
+  //   seam=lib/ship-patch.ts via finish; no_claim=the scoped reviewer's judgment
+  test('finish routes an adjacent base edit as base, and stops for a scoped review of a spliced hunk', () => {
     const f = fx({ 'data/flavor.json': FLAVOR('old', 'old') }, { 'data/flavor.json': FLAVOR('Bright and new', 'old') });
     const reviewed = wtree(f);
     const reviewedBase = mergeBase(f);
     const post = snapshot(f);
     f.advanceBase({ 'data/flavor.json': FLAVOR('old', 'pat-pat') });
     mergeMain(f, { 'data/flavor.json': FLAVOR('Bright and new', 'pat-pat') });
-    const r = finish(f, reviewed, post, ['--reviewed-base', reviewedBase]);
-    expect(lineOf(r.stdout, 'ROUTE')).toMatch(/ behavior=0 .* context=1$/);
-    expect(r.status).toBe(3);
-    const packet = /STOP: base context moved next to the reviewed hunks in data\/flavor\.json: .* reads (\S+),/.exec(r.stdout)?.[1];
-    expect(packet).toBeDefined();
-    const text = fs.readFileSync(packet!, 'utf8');
-    expect(text).toContain('"pat": "pat-pat"');
-    expect(text).toContain('"headline": "Bright and new"');
-    const record = path.join(f.root, 'scoped.json');
-    fs.writeFileSync(record, JSON.stringify({ tree: wtree(f), paths: ['data/flavor.json'], reviewer: 'anthropic/claude-opus-5-5', verdict: 'blocking' }));
-    expect(finish(f, reviewed, post, ['--reviewed-base', reviewedBase, '--context-reviewed', record]).stdout).toContain('STOP: --context-reviewed: the scoped review is "blocking"');
-    fs.writeFileSync(record, JSON.stringify({ tree: reviewed, paths: ['data/flavor.json'], reviewer: 'anthropic/claude-opus-5-5', verdict: 'clean' }));
-    expect(finish(f, reviewed, post, ['--reviewed-base', reviewedBase, '--context-reviewed', record]).stdout).toContain(`STOP: --context-reviewed: the scoped review is for tree ${reviewed.slice(0, 12)}`);
-    fs.writeFileSync(record, JSON.stringify({ tree: wtree(f), paths: [], reviewer: 'anthropic/claude-opus-5-5', verdict: 'clean' }));
-    expect(finish(f, reviewed, post, ['--reviewed-base', reviewedBase, '--context-reviewed', record]).stdout).toContain('STOP: --context-reviewed: the scoped review does not cover data/flavor.json');
-    fs.writeFileSync(record, JSON.stringify({ tree: wtree(f), paths: ['data/flavor.json'], reviewer: 'anthropic/claude-opus-5-5', verdict: 'clean' }));
-    const ok = finish(f, reviewed, post, ['--reviewed-base', reviewedBase, '--context-reviewed', record]);
-    expect([ok.status, ok.stdout.includes('NEXT: Step 16 stage 5')]).toEqual([0, true]);
+    const adjacent = finish(f, reviewed, post, ['--reviewed-base', reviewedBase]);
+    expect([adjacent.status, lineOf(adjacent.stdout, 'ROUTE')], adjacent.stdout).toEqual([0, expect.stringMatching(/ behavior=0 .* base=1 context=0$/)]);
+    expect(adjacent.stdout).toContain('NEXT: Step 16 stage 5');
 
     const guard = (text: string) => text.replace('export const l5 = 5;\n', 'export const l5 = 5;\nguard();\n');
     const inserted = fx({ 'src/m.ts': lines(9) }, { 'src/m.ts': guard(lines(9)) });
@@ -288,28 +325,70 @@ describe('adjacent base edits (GST-384, #3631, founderstar#441)', () => {
     inserted.advanceBase({ 'src/m.ts': lines(9, { 4: 'export const l4 = 40;' }) });
     mergeMain(inserted, { 'src/m.ts': guard(lines(9, { 4: 'export const l4 = 40;' })) });
     const i = finish(inserted, reviewed2, post2, ['--reviewed-base', base2]);
-    expect([i.status, lineOf(i.stdout, 'ROUTE')]).toEqual([3, expect.stringMatching(/ behavior=0 .* context=1$/)]);
+    expect([i.status, lineOf(i.stdout, 'ROUTE')], i.stdout).toEqual([0, expect.stringMatching(/ behavior=0 .* base=1 context=0$/)]);
+
+    const list = (entries: string) => `export const METHODS = [${entries}];\n`;
+    const s = fx({ 'src/methods.ts': list('"prep"') }, { 'src/methods.ts': list('"prep", "brief"') });
+    const reviewed3 = wtree(s);
+    const base3 = mergeBase(s);
+    const post3 = snapshot(s);
+    s.advanceBase({ 'src/methods.ts': list('"prep", "talk"') });
+    mergeMain(s, { 'src/methods.ts': list('"prep", "talk", "brief"') });
+    const r = finish(s, reviewed3, post3, ['--reviewed-base', base3]);
+    expect([r.status, lineOf(r.stdout, 'ROUTE')], r.stdout).toEqual([3, expect.stringMatching(/ behavior=0 .* context=1$/)]);
+    const packet = /STOP: the base merge spliced lines into the reviewed hunks in src\/methods\.ts: .* reads (\S+),/.exec(r.stdout)?.[1];
+    expect(packet).toBeDefined();
+    expect(fs.readFileSync(packet!, 'utf8')).toContain('"prep", "talk", "brief"');
+    const record = path.join(s.root, 'scoped.json');
+    fs.writeFileSync(record, JSON.stringify({ tree: wtree(s), paths: ['src/methods.ts'], reviewer: 'anthropic/claude-opus-5-5', verdict: 'blocking' }));
+    expect(finish(s, reviewed3, post3, ['--reviewed-base', base3, '--context-reviewed', record]).stdout).toContain('STOP: --context-reviewed: the scoped review is "blocking"');
+    fs.writeFileSync(record, JSON.stringify({ tree: reviewed3, paths: ['src/methods.ts'], reviewer: 'anthropic/claude-opus-5-5', verdict: 'clean' }));
+    expect(finish(s, reviewed3, post3, ['--reviewed-base', base3, '--context-reviewed', record]).stdout).toContain(`STOP: --context-reviewed: the scoped review is for tree ${reviewed3.slice(0, 12)}`);
+    fs.writeFileSync(record, JSON.stringify({ tree: wtree(s), paths: [], reviewer: 'anthropic/claude-opus-5-5', verdict: 'clean' }));
+    expect(finish(s, reviewed3, post3, ['--reviewed-base', base3, '--context-reviewed', record]).stdout).toContain('STOP: --context-reviewed: the scoped review does not cover src/methods.ts');
+    fs.writeFileSync(record, JSON.stringify({ tree: wtree(s), paths: ['src/methods.ts'], reviewer: 'anthropic/claude-opus-5-5', verdict: 'clean' }));
+    const ok = finish(s, reviewed3, post3, ['--reviewed-base', base3, '--context-reviewed', record]);
+    expect([ok.status, ok.stdout.includes('NEXT: Step 16 stage 5')], ok.stdout).toEqual([0, true]);
   });
 
-  // Value: protects=same as above, for the receipt carry; and the same added line moved to another function is
-  //   RECEIPT_CARRY_PRODUCT_CHANGED; fails_when=carry refuses the adjacent edit outright, carries it silently, or carries
-  //   a moved hunk; seam=lib/ship-patch.ts; no_claim=gh pr edit (--body stands in)
-  test('carry asks for a scoped review of an adjacent base edit, carries with a clean one, and refuses a moved hunk', () => {
-    const repo = makeFixtureRepo({ prefix: 'ship-rereview-' }); repos.push(repo);
+  // Value: protects=GST-3562 G for the receipt carry: an adjacent base edit next to the branch's unchanged hunk carries with
+  //   no reader (CI at head checks it); a hunk the merge spliced asks for one scoped review and carries with a clean one; the
+  //   same added line moved to another function is RECEIPT_CARRY_PRODUCT_CHANGED; fails_when=carry refuses the adjacent edit,
+  //   carries a spliced hunk silently, or carries a moved hunk; seam=lib/ship-patch.ts; no_claim=gh pr edit (--body stands in)
+  test('carry passes an adjacent base edit, asks for a scoped review of a spliced hunk, and refuses a moved hunk', () => {
     const src = (edit: Record<number, string> = {}) => Array.from({ length: 12 }, (_, i) => edit[i + 1] ?? `exports.v${i + 1} = ${i + 1};`).join('\n') + '\n';
-    repo.git('checkout', '-q', 'main');
-    write(repo.work, 'lib/rows.js', src()); repo.git('add', '-A'); repo.git('commit', '-qm', 'rows'); repo.git('push', '-q', 'origin', 'main');
-    repo.git('checkout', '-q', 'feature'); repo.git('merge', '-q', '--no-edit', 'main');
-    write(repo.work, 'lib/rows.js', src({ 6: 'exports.v6 = 600;' })); repo.git('commit', '-qam', 'feat: v6');
-    const reviewed = repo.git('rev-parse', 'HEAD');
-    const body = path.join(repo.root, 'body.md');
-    fs.writeFileSync(body, placeReceiptFirst('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: reviewed, base: 'main', queue_mode: 'stamp-at-merge' } as any));
-    repo.git('checkout', '-q', 'main');
-    write(repo.work, 'lib/rows.js', src({ 5: 'exports.v5 = "five";' })); repo.git('commit', '-qam', 'main: v5'); repo.git('push', '-q', 'origin', 'main');
-    repo.git('checkout', '-q', 'feature');
-    spawnMerge(repo, { 'lib/rows.js': src({ 5: 'exports.v5 = "five";', 6: 'exports.v6 = 600;' }) });
-    const head = repo.git('rev-parse', 'HEAD');
-    const carry = (extra: string[] = []) => runBin(repo, 'gstack-ship-receipt', ['carry', '--body', body, '--base', 'main', ...extra]);
+    const setup = (reviewedEdit: Record<number, string>, baseEdit: Record<number, string>, merged: Record<number, string>) => {
+      const repo = makeFixtureRepo({ prefix: 'ship-rereview-' }); repos.push(repo);
+      repo.git('checkout', '-q', 'main');
+      write(repo.work, 'lib/rows.js', src()); repo.git('add', '-A'); repo.git('commit', '-qm', 'rows'); repo.git('push', '-q', 'origin', 'main');
+      repo.git('checkout', '-q', 'feature'); repo.git('merge', '-q', '--no-edit', 'main');
+      write(repo.work, 'lib/rows.js', src(reviewedEdit)); repo.git('commit', '-qam', 'feat: v6');
+      const reviewed = repo.git('rev-parse', 'HEAD');
+      const body = path.join(repo.root, 'body.md');
+      fs.writeFileSync(body, placeReceipt('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: reviewed, base: 'main', queue_mode: 'stamp-at-merge' } as any));
+      repo.git('checkout', '-q', 'main');
+      write(repo.work, 'lib/rows.js', src(baseEdit)); repo.git('commit', '-qam', 'main: edit'); repo.git('push', '-q', 'origin', 'main');
+      repo.git('checkout', '-q', 'feature');
+      spawnMerge(repo, { 'lib/rows.js': src(merged) });
+      const carry = (extra: string[] = []) => runBin(repo, 'gstack-ship-receipt', ['carry', '--body', body, '--base', 'main', ...extra]);
+      return { repo, reviewed, head: repo.git('rev-parse', 'HEAD'), body, carry };
+    };
+
+    const adjacent = setup({ 6: 'exports.v6 = 600;' }, { 5: 'exports.v5 = "five";' }, { 5: 'exports.v5 = "five";', 6: 'exports.v6 = 600;' });
+    const passed = adjacent.carry();
+    expect(passed.status, passed.err).toBe(EXIT.ok);
+    expect(extractReceipt(fs.readFileSync(adjacent.body, 'utf8')).receipt!.carry!.reason).toContain('base context moved next to unchanged own lines (lib/rows.js; CI at head checks it)');
+    const guard = (text: string, after: string) => text.replace('authorize();\n', '').replace(after + '\n', after + '\nauthorize();\n');
+    const rows = () => fs.readFileSync(path.join(adjacent.repo.work, 'lib/rows.js'), 'utf8');
+    write(adjacent.repo.work, 'lib/rows.js', guard(rows(), 'exports.v2 = 2;')); adjacent.repo.git('commit', '-qam', 'feat: guard v2');
+    fs.writeFileSync(adjacent.body, placeReceipt('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: adjacent.repo.git('rev-parse', 'HEAD'), base: 'main', queue_mode: 'stamp-at-merge' } as any));
+    write(adjacent.repo.work, 'lib/rows.js', guard(rows(), 'exports.v4 = 4;')); adjacent.repo.git('commit', '-qam', 'feat: move the guard');
+    const moved = adjacent.carry();
+    expect(moved.status).toBe(EXIT.refused);
+    expect(moved.out).toContain('RECEIPT_CARRY_PRODUCT_CHANGED');
+    expect(moved.err).toContain('lib/rows.js');
+
+    const { repo, reviewed, head, body, carry } = setup({ 6: 'exports.v6 = 6 + 60;' }, { 6: 'exports.v6 = 6 + 7;' }, { 6: 'exports.v6 = 6 + 7 + 60;' });
     fs.writeFileSync(path.join(repo.work, '.git', 'gstack'), 'not a directory');
     const blocked = carry();
     expect([blocked.status, blocked.out.includes('RECEIPT_CARRY_REFUSED'), blocked.err.includes('cannot be written')]).toEqual([EXIT.refused, true, true]);
@@ -327,24 +406,15 @@ describe('adjacent base edits (GST-384, #3631, founderstar#441)', () => {
     fs.writeFileSync(record, JSON.stringify({ head, paths: ['lib/rows.js'], reviewer: 'anthropic/claude-opus-5-5', verdict: 'clean' }));
     const ok = carry(['--scoped-review', record]);
     expect(ok.status).toBe(EXIT.ok);
-    expect(extractReceipt(fs.readFileSync(body, 'utf8')).receipt!.carry!.reason).toBe('base merge + base context moved (scoped review by anthropic/claude-opus-5-5: lib/rows.js)');
-    const guard = (text: string, after: string) => text.replace('authorize();\n', '').replace(after + '\n', after + '\nauthorize();\n');
-    const rows = () => fs.readFileSync(path.join(repo.work, 'lib/rows.js'), 'utf8');
-    write(repo.work, 'lib/rows.js', guard(rows(), 'exports.v2 = 2;')); repo.git('commit', '-qam', 'feat: guard v2');
-    fs.writeFileSync(body, placeReceiptFirst('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: repo.git('rev-parse', 'HEAD'), base: 'main', queue_mode: 'stamp-at-merge' } as any));
-    write(repo.work, 'lib/rows.js', guard(rows(), 'exports.v4 = 4;')); repo.git('commit', '-qam', 'feat: move the guard');
-    const moved = carry();
-    expect(moved.status).toBe(EXIT.refused);
-    expect(moved.out).toContain('RECEIPT_CARRY_PRODUCT_CHANGED');
-    expect(moved.err).toContain('lib/rows.js');
+    expect(extractReceipt(fs.readFileSync(body, 'utf8')).receipt!.carry!.reason).toBe('base merge + spliced hunks (scoped review by anthropic/claude-opus-5-5: lib/rows.js)');
   });
 });
 
 describe('carry with a context path and a gap elsewhere (GST-407 cycle 5)', () => {
-  // Value: protects=a scoped review of the context paths carries only when the rest of the product diff is unchanged;
-  //   fails_when=a product path the walk skips (a stamp_files sibling whose glob a base edit demoted, here plugin/b.json,
-  //   whose branch edit also landed on main) drops out of the product patch-id unnamed and the receipt carries under a
-  //   scoped review that never saw it; seam=bin/gstack-ship-receipt cmdCarry; no_claim=none
+  // Value: protects=a context path carries only when the rest of the product diff is unchanged, and once it is, a large
+  //   context path carries with no reader (GST-3562 G); fails_when=a product path the walk skips (a stamp_files sibling
+  //   whose glob a base edit demoted, here plugin/b.json, whose branch edit also landed on main) drops out of the product
+  //   patch-id unnamed and the receipt carries without it; seam=bin/gstack-ship-receipt cmdCarry; no_claim=none
   test('carry refuses a product patch-id gap outside the context paths', () => {
     const repo = makeFixtureRepo({ prefix: 'ship-rereview-gap-' }); repos.push(repo);
     const src = (edit: Record<number, string> = {}) => Array.from({ length: 12 }, (_, i) => edit[i + 1] ?? `exports.v${i + 1} = ${i + 1};`).join('\n') + '\n';
@@ -357,7 +427,7 @@ describe('carry with a context path and a gap elsewhere (GST-407 cycle 5)', () =
     write(repo.work, 'lib/rows.js', src({ 6: 'exports.v6 = 600;' })); write(repo.work, 'plugin/b.json', json('b2')); repo.git('commit', '-qam', 'feat: v6, b2');
     const reviewed = repo.git('rev-parse', 'HEAD');
     const body = path.join(repo.root, 'body.md');
-    fs.writeFileSync(body, placeReceiptFirst('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: reviewed, base: 'main', queue_mode: 'stamp-at-merge' } as any));
+    fs.writeFileSync(body, placeReceipt('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: reviewed, base: 'main', queue_mode: 'stamp-at-merge' } as any));
     repo.git('checkout', '-q', 'main');
     write(repo.work, 'lib/rows.js', src({ 5: 'exports.v5 = "five";' })); write(repo.work, 'plugin/b.json', json('b2')); write(repo.work, 'plugin/a.json', json('a2'));
     repo.git('commit', '-qam', 'main: v5, b2 landed, a2'); repo.git('push', '-q', 'origin', 'main');
@@ -367,13 +437,14 @@ describe('carry with a context path and a gap elsewhere (GST-407 cycle 5)', () =
     expect([gap.status, gap.out.trim().split('\n')[0]]).toEqual([EXIT.refused, 'CARRY: refused (RECEIPT_CARRY_PRODUCT_CHANGED)']);
     write(repo.work, 'plugin/b.json', json('b')); write(repo.work, 'lib/rows.js', src({ 5: 'exports.v5 = "five";', 6: 'exports.v6 = 600;' }) + Array.from({ length: 220 }, (_, i) => `exports.w${i} = ${i};\n`).join(''));
     repo.git('commit', '-qam', 'feat: many rows');
-    fs.writeFileSync(body, placeReceiptFirst('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: repo.git('rev-parse', 'HEAD'), base: 'main', queue_mode: 'stamp-at-merge' } as any));
+    fs.writeFileSync(body, placeReceipt('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: repo.git('rev-parse', 'HEAD'), base: 'main', queue_mode: 'stamp-at-merge' } as any));
     repo.git('checkout', '-q', 'main');
     write(repo.work, 'lib/rows.js', src({ 5: 'exports.v5 = "5";' })); repo.git('commit', '-qam', 'main: v5 again'); repo.git('push', '-q', 'origin', 'main');
     repo.git('checkout', '-q', 'feature');
     spawnMerge(repo, { 'lib/rows.js': src({ 5: 'exports.v5 = "5";', 6: 'exports.v6 = 600;' }) + Array.from({ length: 220 }, (_, i) => `exports.w${i} = ${i};\n`).join('') });
     const big = runBin(repo, 'gstack-ship-receipt', ['carry', '--body', body, '--base', 'main']);
-    expect([big.status, big.out.trim().split('\n')[0], big.err.includes('too large for the scoped review')]).toEqual([EXIT.refused, 'CARRY: refused (RECEIPT_CARRY_PRODUCT_CHANGED)', true]);
+    expect(big.status, big.err).toBe(EXIT.ok);
+    expect(extractReceipt(fs.readFileSync(body, 'utf8')).receipt!.carry!.reason).toContain('base context moved next to unchanged own lines (lib/rows.js; CI at head checks it)');
   });
 });
 
@@ -395,7 +466,7 @@ describe('test-only and audit-requested edits after the docs audit (GST-391, gbr
     f.write({ 'test/b.test.ts': `${spec('b')}test('b is even', () => expect(2 % 2).toBe(0));\n` }); f.commit('test: add a case');
     const ask = finish(f, reviewed, post, ['--reviewed-base', mergeBase(f)]);
     expect(lineOf(ask.stdout, 'ROUTE')).toMatch(/ behavior=0 docs=0 metadata=0 tests=1 /);
-    expect([ask.status, lineOf(ask.stdout, 'STOP')]).toEqual([3, expect.stringContaining('STOP: test code changed since review in test/b.test.ts: one fix-check reviewer reads ')]);
+    expect([ask.status, lineOf(ask.stdout, 'STOP')]).toEqual([3, expect.stringContaining('STOP: test code changed since review in test/b.test.ts: one scoped reader (not a review round) reads ')]);
     const packet = /reads (\S+\.md), then/.exec(ask.stdout)![1]!;
     expect(fs.readFileSync(packet, 'utf8')).toContain("test('b is even'");
     const record = path.join(f.root, 'tests-reviewed.json');
@@ -413,7 +484,7 @@ describe('test-only and audit-requested edits after the docs audit (GST-391, gbr
       const pw = snapshot(w);
       w.write({ 'test/gate.test.ts': after }); w.commit(`test: ${name}`);
       const out = finish(w, rw, pw, ['--reviewed-base', mergeBase(w)]);
-      expect([name, out.status, lineOf(out.stdout, 'STOP')]).toEqual([name, 3, expect.stringContaining('STOP: test code changed since review in test/gate.test.ts: one fix-check reviewer reads ')]);
+      expect([name, out.status, lineOf(out.stdout, 'STOP')]).toEqual([name, 3, expect.stringContaining('STOP: test code changed since review in test/gate.test.ts: one scoped reader (not a review round) reads ')]);
     }
 
     const long = fx({}, { 'src/b.ts': 'export const b = 2;\n', 'test/b.test.ts': spec('b') });
@@ -421,7 +492,7 @@ describe('test-only and audit-requested edits after the docs audit (GST-391, gbr
     const plong = snapshot(long);
     long.write({ 'test/b.test.ts': spec('b') + Array.from({ length: 250 }, (_, i) => `test('case ${i}', () => expect(${i}).toBe(${i}));\n`).join('') }); long.commit('test: 250 cases');
     const tooLong = finish(long, rlong, plong, ['--reviewed-base', mergeBase(long)]);
-    expect([tooLong.status, lineOf(tooLong.stdout, 'STOP')]).toEqual([3, 'STOP: behavior, tests or build inputs changed since review (test/b.test.ts): insert 5–11.5 → 12–14 → 16 before Step 17 (stage 2.1)']);
+    expect([tooLong.status, lineOf(tooLong.stdout, 'STOP')]).toEqual([3, 'STOP: behavior, tests or build inputs changed since review (test/b.test.ts): insert 5–11.5 → 12–14 → 16 before Step 17; plan that Step 9 with gstack-review-plan --post-review, which at the round cap plans one read-only full review of the final head (stage 2.1)']);
     expect(tooLong.stdout).toContain('too large for the scoped review (over 200 lines in a section): test/b.test.ts');
 
     for (const [rel, route] of [['src/main/java/ABTest.java', 'behavior=1 docs=0 metadata=0 tests=0'], ['app/test_mode.py', 'behavior=1 docs=0 metadata=0 tests=0'], ['tests/test_mode.py', 'behavior=0 docs=0 metadata=0 tests=1']] as const) {
@@ -503,6 +574,28 @@ describe('test-only and audit-requested edits after the docs audit (GST-391, gbr
     expect(big.stdout).toContain('STOP: --docs-requested docs/KEY_FILES.md');
   });
 
+  // Value: protects=an audit that names the requested doc as path:line or path:line:column (FOUN-32 via Vorflux at 2af3822f)
+  //   still backs the fix, while a different file sharing the path's prefix never does; fails_when=a correct requested fix stops
+  //   on how the audit wrote the location, or a sibling file's note waves the fix through; seam=finish --docs-requested;
+  //   no_claim=the audit child's wording
+  test.each([
+    ['path:line', 'docs/KEY_FILES.md:8: the src/b.ts entry is missing', true],
+    ['path:line:column', 'docs/KEY_FILES.md:8:12 the src/b.ts entry is missing', true],
+    ['path then "line"', 'docs/KEY_FILES.md: line 8 is missing the src/b.ts entry', true],
+    ['another file sharing the prefix', 'docs/KEY_FILES.md.tmpl:8: the src/b.ts entry is missing', false],
+  ])('--docs-requested matches the audit naming the doc as %s: %p', (_name, decision, named) => {
+    const index = Array.from({ length: 30 }, (_, i) => `- entry ${i}`).join('\n') + '\n';
+    const f = fx({ 'docs/KEY_FILES.md': index });
+    const reviewed = wtree(f);
+    const post = snapshot(f, ['docs']);
+    const result = path.join(f.root, 'a1-result.json');
+    fs.writeFileSync(result, JSON.stringify({ schema_version: 1, audit_id: 'a1', status: 'current', files_updated: [], files_reviewed: ['docs/KEY_FILES.md'], blockers: [], decisions: [decision], documentation_section: 'x' }));
+    f.write({ 'docs/KEY_FILES.md': index + '- src/b.ts: the b constant\n' }); f.commit('docs: index link');
+    const r = finish(f, reviewed, post, ['--reviewed-base', mergeBase(f), '--docs-rechecked', '--docs-requested', 'docs/KEY_FILES.md', '--docs-result', result]);
+    if (named) expect([r.status, lineOf(r.stdout, 'DOCS')]).toEqual([0, expect.stringContaining('requested=1')]);
+    else expect(r.stdout).toContain("STOP: --docs-requested docs/KEY_FILES.md is not named in the audit result's blockers or decisions");
+  });
+
   // Value: protects=an audit launch the child's install check refused is not counted, once per invocation; a crashed child,
   //   a completed audit and output that only quotes a refusal are counted, and a second refusal stops; fails_when=the refusal
   //   burns the only retry (gbrain #8084) or refusals relaunch forever; seam=none; no_claim=the parent's launch
@@ -530,28 +623,62 @@ describe('test-only and audit-requested edits after the docs audit (GST-391, gbr
     const reset = f.run(path.join(BIN, 'gstack-docs-candidate'), ['attempt', refused, '--state', corrupt]);
     expect([reset.status, reset.stdout.includes('ATTEMPT: counted (a second install refusal in this invocation)')]).toEqual([3, true]);
   });
+
+  // Value: protects=a child whose install check refused document-release and that then reported the refusal as a blocked result
+  //   (no file reviewed or updated, as Step 14.5's contract asks) does not spend the PR's re-audit (CAPY-1, yc-software/qm#3974);
+  //   fails_when=that blocked line reads as an audit, or a blocked result that reviewed or updated a file stops counting; seam=none
+  test('gstack-docs-candidate attempt does not count an install refusal reported as an empty blocked result', () => {
+    const f = fx();
+    const out = (name: string, text: string) => { const p = path.join(f.root, name); fs.writeFileSync(p, text); return p; };
+    const attempt = (file: string, state: string) => f.run(path.join(BIN, 'gstack-docs-candidate'), ['attempt', file, '--state', path.join(f.root, state)]).stdout.trim();
+    const refusal = 'SESSION_KIND: spawned\nINSTALL: fail verdict — the install verdict certified for=review-voice, which does not cover claude that document-release needs; fix: run the installer (INSTALL_UNVERIFIED)\nGSTACK_RESULT: skill=document-release status=refused run=-\n';
+    const blocked = (reviewed: string[], updated: string[]) => JSON.stringify({ schema_version: 1, audit_id: 'a1', status: 'blocked', files_updated: updated, files_reviewed: reviewed, blockers: ['install admission refused document-release'], decisions: [], documentation_section: 'blocked' }) + '\n';
+    expect(attempt(out('empty.txt', refusal + blocked([], [])), 's1.json')).toBe("ATTEMPT: not-counted (the audit child's install check refused document-release)");
+    expect(attempt(out('reviewed.txt', refusal + blocked(['README.md'], [])), 's2.json')).toBe('ATTEMPT: counted');
+    expect(attempt(out('updated.txt', refusal + blocked([], ['README.md'])), 's3.json')).toBe('ATTEMPT: counted');
+    expect(attempt(out('current.txt', refusal + JSON.stringify({ schema_version: 1, audit_id: 'a1', status: 'current', files_updated: [], files_reviewed: [] }) + '\n'), 's4.json')).toBe('ATTEMPT: counted');
+  });
 });
 
-describe('preflight carry route for an adjacent base edit (GST-442)', () => {
-  // Value: protects=/ship Step 1's carry check offers the scoped review when the base edited context next to a reviewed hunk,
-  //   instead of treating the refusal as "run the full loop", and its dry run writes nothing; fails_when=preflight acts only on
-  //   'CARRY: would carry' or carry --dry-run writes the packet; seam=gstack-ship-receipt carry --dry-run; no_claim=the reviewer
+describe('preflight carry route for a spliced hunk (GST-442)', () => {
+  // Value: protects=/ship Step 1's carry check offers the scoped review when the base merge spliced lines into a reviewed hunk
+  //   (GST-3562 G: an adjacent base edit alone now carries), instead of treating the refusal as "run the full loop", and its
+  //   dry run writes nothing; fails_when=preflight acts only on 'CARRY: would carry' or carry --dry-run writes the packet;
+  //   seam=gstack-ship-receipt carry --dry-run; no_claim=the reviewer
   test('preflight routes RECEIPT_CARRY_SCOPED_REVIEW to one scoped review, and the dry run writes no packet', () => {
     const src = (edit: Record<number, string> = {}) => Array.from({ length: 12 }, (_, i) => edit[i + 1] ?? `exports.v${i + 1} = ${i + 1};`).join('\n') + '\n';
-    const f = fx({ 'lib/rows.js': src() }, { 'lib/rows.js': src({ 6: 'exports.v6 = 600;' }) });
+    const f = fx({ 'lib/rows.js': src() }, { 'lib/rows.js': src({ 6: 'exports.v6 = 6 + 60;' }) });
     const reviewed = f.git('rev-parse', 'HEAD').stdout.trim();
-    f.advanceBase({ 'lib/rows.js': src({ 5: 'exports.v5 = "five";' }) });
-    mergeMain(f, { 'lib/rows.js': src({ 5: 'exports.v5 = "five";', 6: 'exports.v6 = 600;' }) });
+    f.advanceBase({ 'lib/rows.js': src({ 6: 'exports.v6 = 6 + 7;' }) });
+    mergeMain(f, { 'lib/rows.js': src({ 6: 'exports.v6 = 6 + 7 + 60;' }) });
     const head = f.git('rev-parse', 'HEAD').stdout.trim();
     const view = path.join(f.root, 'view.json');
-    fs.writeFileSync(view, JSON.stringify({ body: placeReceiptFirst('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: reviewed, base: 'main', queue_mode: 'stamp-at-merge' } as any), headRefOid: head }));
+    fs.writeFileSync(view, JSON.stringify({ body: placeReceipt('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: reviewed, base: 'main', queue_mode: 'stamp-at-merge' } as any), headRefOid: head }));
     f.gh(`case "$1 $2" in "pr list") echo 9 ;; "pr view") cat '${view}' ;; *) exit 1 ;; esac`);
     const r = f.run(PREFLIGHT, ['--base', 'main']);
     expect(lineOf(r.stdout, 'CARRY')).toBe('CARRY: refused (RECEIPT_CARRY_SCOPED_REVIEW)');
-    expect(r.stdout).toMatch(/^NEXT: carry route \(Step 1\.4\): .*fix what the base merge broke.*commit and push.*writes the packet.*one fix-check reviewer.*--scoped-review <record\.json>/m);
+    expect(r.stdout).toMatch(/^NEXT: carry route \(Step 1\.4\): .*fix what the base merge broke.*commit and push.*writes the packet.*one scoped reader \(not a review round\).*--scoped-review <record\.json>/m);
     expect(fs.existsSync(path.join(f.work, '.git', 'gstack', `scoped-review-${head.slice(0, 12)}.md`))).toBe(false);
     const wrote = f.run(path.join(BIN, 'gstack-ship-receipt'), ['carry', '--pr', '9', '--base', 'main']);
     expect([wrote.status, fs.existsSync(path.join(f.work, '.git', 'gstack', `scoped-review-${head.slice(0, 12)}.md`))]).toEqual([EXIT.refused, true]);
+  });
+
+  // Value: protects=the would-carry NEXT line names the push before the carry, since carry --pr refuses a HEAD that is not the
+  //   PR's pushed head (bin/gstack-ship-receipt), and the early push's secrets scan and CI wait come before the pregate;
+  //   fails_when=the NEXT line sends the agent from the pregate straight to carry; seam=gh; no_claim=the carry itself
+  test("preflight's would-carry route commits, pushes early and waits for CI before the pregate and the carry", () => {
+    const src = (edit: Record<number, string> = {}) => Array.from({ length: 12 }, (_, i) => edit[i + 1] ?? `exports.v${i + 1} = ${i + 1};`).join('\n') + '\n';
+    const f = fx({ 'lib/rows.js': src() }, { 'lib/rows.js': src({ 6: 'exports.v6 = 600;' }) });
+    const reviewed = f.git('rev-parse', 'HEAD').stdout.trim();
+    f.advanceBase({ 'lib/other.js': 'exports.other = 1;\n' });
+    mergeMain(f);
+    const head = f.git('rev-parse', 'HEAD').stdout.trim();
+    const view = path.join(f.root, 'view.json');
+    fs.writeFileSync(view, JSON.stringify({ body: placeReceipt('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: reviewed, base: 'main', queue_mode: 'stamp-at-merge' } as any), headRefOid: head }));
+    f.gh(`case "$1 $2" in "pr list") echo 9 ;; "pr view") cat '${view}' ;; *) exit 1 ;; esac`);
+    const r = f.run(PREFLIGHT, ['--base', 'main']);
+    expect(lineOf(r.stdout, 'CARRY')).toMatch(/^CARRY: would carry/);
+    expect(r.stdout).toMatch(/^NEXT: carry route \(Step 1\.4\): .*commit, gstack-ship-release push --branch \S+ --early, gstack-ci-carry wait --base main \(CI_CARRY: none is not a stop\), gstack-pregate --allow-repo-commands, then gstack-ship-receipt carry --pr 9 --base main --pregate/m);
   });
 
   // Value: protects=the dry run offers the scoped route only when nothing else would refuse the carry, so preflight never sends
@@ -559,13 +686,13 @@ describe('preflight carry route for an adjacent base edit (GST-442)', () => {
   //   round 2); fails_when=the dry run returns the scoped refusal before the receipt's other carry checks; seam=gh; no_claim=none
   test('a dry run that the receipt would refuse anyway names that refusal, not the scoped route', () => {
     const src = (edit: Record<number, string> = {}) => Array.from({ length: 12 }, (_, i) => edit[i + 1] ?? `exports.v${i + 1} = ${i + 1};`).join('\n') + '\n';
-    const f = fx({ 'lib/rows.js': src() }, { 'lib/rows.js': src({ 6: 'exports.v6 = 600;' }) });
+    const f = fx({ 'lib/rows.js': src() }, { 'lib/rows.js': src({ 6: 'exports.v6 = 6 + 60;' }) });
     const reviewed = f.git('rev-parse', 'HEAD').stdout.trim();
-    f.advanceBase({ 'lib/rows.js': src({ 5: 'exports.v5 = "five";' }) });
-    mergeMain(f, { 'lib/rows.js': src({ 5: 'exports.v5 = "five";', 6: 'exports.v6 = 600;' }) });
+    f.advanceBase({ 'lib/rows.js': src({ 6: 'exports.v6 = 6 + 7;' }) });
+    mergeMain(f, { 'lib/rows.js': src({ 6: 'exports.v6 = 6 + 7 + 60;' }) });
     const head = f.git('rev-parse', 'HEAD').stdout.trim();
     const view = path.join(f.root, 'view.json');
-    fs.writeFileSync(view, JSON.stringify({ body: placeReceiptFirst('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: reviewed, base: 'main', queue_mode: 'stamp-at-merge', gstack_version: '1.0.0' } as any), headRefOid: head }));
+    fs.writeFileSync(view, JSON.stringify({ body: placeReceipt('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: reviewed, base: 'main', queue_mode: 'stamp-at-merge', gstack_version: '1.0.0' } as any), headRefOid: head }));
     f.gh(`case "$1 $2" in "pr list") echo 9 ;; "pr view") cat '${view}' ;; *) exit 1 ;; esac`);
     const r = f.run(path.join(BIN, 'gstack-ship-receipt'), ['carry', '--pr', '9', '--base', 'main', '--dry-run']);
     expect([r.status, lineOf(r.stdout, 'CARRY')]).toEqual([EXIT.refused, 'CARRY: refused (RECEIPT_CARRY_REFUSED)']);
@@ -660,5 +787,130 @@ describe('a CHANGELOG re-heading after the docs audit (GST-906, GBRA-258, gbrain
       if (verdict === 'fresh') expect([name, r.status, lineOf(r.stdout, 'DOCS')]).toEqual([name, 0, expect.stringContaining('DOCS: fresh against the Step 14.5 post-audit snapshot')]);
       else expect([name, r.status, lineOf(r.stdout, 'DOCS')]).toEqual([name, 3, 'DOCS: stale (CHANGELOG.md)']);
     }
+  });
+});
+
+
+// Value: protects=GST-3562 G: a base merge that puts lines next to the branch's reviewed, unchanged hunk counts as reviewed
+//   however large either side is (founderstar#515, #3923 once needed a scoped read), with CI on the merged head as the check;
+//   the scoped-review cap now applies to hunks the merge spliced, where only the branch's own lines count;
+//   fails_when=finish asks for a reader or the behavior route for unchanged own lines, or lets a spliced section the branch's
+//   own lines push over the cap reach the scoped read; seam=comparePath + contextPacket's count
+describe('base lines next to unchanged own lines need no reader; the cap binds spliced hunks (GST-1226, GST-3562 G)', () => {
+  const block = (name: string, n: number) => Array.from({ length: n }, (_, i) => `export const ${name}${i + 1} = ${i + 1};`);
+  const join = (rows: string[]) => rows.join('\n') + '\n';
+  const at = (n: number, after: number, add: string[]) => { const rows = lines(n).trimEnd().split('\n'); rows.splice(after, 0, ...add); return rows; };
+  const routed = (r: { status: number | null; stdout: string }) => [r.status, lineOf(r.stdout, 'ROUTE').replace(/^.* behavior=/, 'behavior='), r.stdout.includes('STOP: the base merge spliced lines into the reviewed hunks in src/shots.ts'), r.stdout.includes('SCOPED_REVIEW: too large')];
+  const reviewedAsBase = [0, 'behavior=0 docs=0 metadata=0 tests=0 base=1 context=0', false, false];
+
+  test('210 lines another PR merged at base next to the branch\'s 76 reviewed lines count as reviewed', () => {
+    const pr = block('pr', 76), other = block('other', 210);
+    const f = fx({ 'src/shots.ts': lines(20) }, { 'src/shots.ts': join(at(20, 10, pr)) });
+    const reviewed = wtree(f), reviewedBase = mergeBase(f), post = snapshot(f);
+    f.advanceBase({ 'src/shots.ts': join(at(20, 11, other)) });
+    const merged = at(20, 11, other); merged.splice(10, 0, ...pr);
+    mergeMain(f, { 'src/shots.ts': join(merged) });
+    expect(f.git('show', 'HEAD:src/shots.ts').stdout).toBe(join(merged));
+    expect(routed(finish(f, reviewed, post, ['--reviewed-base', reviewedBase]))).toEqual(reviewedAsBase);
+  });
+
+  test('a changed trailing context line with the same +/- lines beside a 221-line base rewrite counts as reviewed', () => {
+    const pr = block('pr', 76);
+    const f = fx({ 'src/shots.ts': lines(300) }, { 'src/shots.ts': join(at(300, 10, pr)) });
+    const reviewed = wtree(f), reviewedBase = mergeBase(f), post = snapshot(f);
+    const edits: Record<number, string> = { 12: 'export const l12 = 120;' };
+    for (let i = 60; i <= 280; i++) edits[i] = `export const l${i} = ${i * 10};`;
+    f.advanceBase({ 'src/shots.ts': lines(300, edits) });
+    const merged = lines(300, edits).trimEnd().split('\n'); merged.splice(10, 0, ...pr);
+    mergeMain(f, { 'src/shots.ts': join(merged) });
+    expect(f.git('show', 'HEAD:src/shots.ts').stdout).toBe(join(merged));
+    expect(routed(finish(f, reviewed, post, ['--reviewed-base', reviewedBase]))).toEqual(reviewedAsBase);
+  });
+
+  test('the branch\'s own 230 unchanged lines and a base change past BASE_SECTION_CEILING count as reviewed', () => {
+    for (const [own, base] of [[230, 5], [76, 2100]]) {
+      const pr = block('pr', own), other = block('other', base);
+      const f = fx({ 'src/shots.ts': lines(20) }, { 'src/shots.ts': join(at(20, 10, pr)) });
+      const reviewed = wtree(f), reviewedBase = mergeBase(f), post = snapshot(f);
+      f.advanceBase({ 'src/shots.ts': join(at(20, 11, other)) });
+      const merged = at(20, 11, other); merged.splice(10, 0, ...pr);
+      mergeMain(f, { 'src/shots.ts': join(merged) });
+      expect(routed(finish(f, reviewed, post, ['--reviewed-base', reviewedBase]))).toEqual(reviewedAsBase);
+    }
+  });
+
+  test('20 spliced lines reach the scoped read; 120 spliced lines pass the cap and take the behavior route', () => {
+    const spliced = (n: number) => {
+      const edit = (v: (i: number) => string) => Object.fromEntries(Array.from({ length: n }, (_, i) => [i + 3, `export const l${i + 3} = ${v(i + 3)};`]));
+      const f = fx({ 'src/shots.ts': lines(n + 10) }, { 'src/shots.ts': lines(n + 10, edit(i => `${i} + 1000`)) });
+      const reviewed = wtree(f), reviewedBase = mergeBase(f), post = snapshot(f);
+      f.advanceBase({ 'src/shots.ts': lines(n + 10, edit(i => `${i} + 7`)) });
+      mergeMain(f, { 'src/shots.ts': lines(n + 10, edit(i => `${i} + 7 + 1000`)) });
+      return finish(f, reviewed, post, ['--reviewed-base', reviewedBase]);
+    };
+    expect(routed(spliced(20))).toEqual([3, 'behavior=0 docs=0 metadata=0 tests=0 base=0 context=1', true, false]);
+    const big = spliced(120);
+    expect(routed(big)).toEqual([3, 'behavior=1 docs=0 metadata=0 tests=0 base=0 context=0', false, true]);
+    expect(big.stdout).toContain('STOP: behavior, tests or build inputs changed since review (src/shots.ts)');
+  });
+});
+
+// Value: protects=GST-3562 G for the carry: a base merge that only changes context lines inside or next to the branch's own
+//   unchanged hunks carries with no reader however large the sections are (founderstar#802 once needed a scoped read); the
+//   scoped-review cap binds spliced hunks, counting only the branch's own +/- lines; fails_when=carry refuses unchanged own
+//   lines, or lets a spliced section the branch's own lines push over the cap reach the scoped read;
+//   seam=bin/gstack-ship-receipt cmdCarry + contextPacket's count; no_claim=the scoped reviewer's judgment
+describe('carry passes moved context next to unchanged own lines; the cap binds spliced hunks (GST-2229, GST-3562 G)', () => {
+  const row = (at: number, v: string | number = at) => `exports.v${at} = ${v};`;
+  /** `hunks` branch hunks 15 lines apart, alternating a 1-to-3 replacement and a 3-line insertion; the base edits the line two below each of the first `edits` spots, inside a branch hunk's context where there is one. */
+  const file = (hunks: number, edits: number, pr: boolean, base: boolean) => Array.from({ length: 15 * Math.max(hunks, edits) + 10 }, (_, i) => {
+    const at = i + 1, k = (at - 10) / 15, e = (at - 12) / 15;
+    const line = base && Number.isInteger(e) && e >= 0 && e < edits ? row(at, `"base ${at}"`) : row(at);
+    if (!pr || !Number.isInteger(k) || k < 0 || k >= hunks) return [line];
+    const added = [0, 1, 2].map(j => `exports.pr${at}_${j} = ${j};`);
+    return k % 2 ? [line, ...added] : added;
+  }).flat().join('\n') + '\n';
+  const carryOf = (main: string, branch: string, base: string, merged: string) => {
+    const repo = makeFixtureRepo({ prefix: 'ship-rereview-own-' }); repos.push(repo);
+    repo.git('checkout', '-q', 'main');
+    write(repo.work, 'lib/game.js', main); repo.git('add', '-A'); repo.git('commit', '-qm', 'game'); repo.git('push', '-q', 'origin', 'main');
+    repo.git('checkout', '-q', 'feature'); repo.git('merge', '-q', '--no-edit', 'main');
+    write(repo.work, 'lib/game.js', branch); repo.git('commit', '-qam', 'feat: game');
+    const body = path.join(repo.root, 'body.md');
+    fs.writeFileSync(body, placeReceipt('## Summary\n\nProse.\n', { schema_version: 1, pr: 9, head: repo.git('rev-parse', 'HEAD'), base: 'main', queue_mode: 'stamp-at-merge' } as any));
+    repo.git('checkout', '-q', 'main');
+    write(repo.work, 'lib/game.js', base); repo.git('commit', '-qam', 'main: context'); repo.git('push', '-q', 'origin', 'main');
+    repo.git('checkout', '-q', 'feature');
+    spawnMerge(repo, { 'lib/game.js': merged });
+    expect(fs.readFileSync(path.join(repo.work, 'lib/game.js'), 'utf8')).toBe(merged);
+    return { r: runBin(repo, 'gstack-ship-receipt', ['carry', '--body', body, '--base', 'main']), body };
+  };
+  const carry = (hunks: number, edits = hunks) => carryOf(file(hunks, edits, false, false), file(hunks, edits, true, false), file(hunks, edits, false, true), file(hunks, edits, true, true));
+  const spliced = (n: number) => {
+    const text = (v: (i: number) => string) => Array.from({ length: n + 10 }, (_, i) => row(i + 1, i >= 2 && i < n + 2 ? v(i + 1) : i + 1)).join('\n') + '\n';
+    return carryOf(text(i => String(i)), text(i => `${i} + 1000`), text(i => `${i} + 7`), text(i => `${i} + 7 + 1000`)).r;
+  };
+  const section = (text: string, label: string) => (new RegExp(`^${label}\\n\`\`\`diff\\n([\\s\\S]*?)\\n\`\`\`$`, 'm').exec(text)?.[1] ?? '').split('\n');
+  const own = (rows: string[]) => rows.filter(l => /^[+-]/.test(l)).length;
+
+  test('22 or 60 unchanged branch hunks and 30 scattered base edits carry with no reader', () => {
+    for (const [hunks, edits] of [[22, 22], [60, 60], [4, 30]]) {
+      const { r, body } = carry(hunks, edits);
+      expect(r.status, r.err).toBe(EXIT.ok);
+      expect(r.err).not.toContain('SCOPED_REVIEW');
+      expect(extractReceipt(fs.readFileSync(body, 'utf8')).receipt!.carry!.reason).toContain('base context moved next to unchanged own lines (lib/game.js; CI at head checks it)');
+    }
+  });
+
+  test('20 spliced lines reach the scoped read with only their own lines counted; 120 are too large for it', () => {
+    const ask = spliced(20);
+    expect([ask.status, ask.out.trim().split('\n')[0]], ask.err).toEqual([EXIT.refused, 'CARRY: refused (RECEIPT_CARRY_SCOPED_REVIEW)']);
+    const at = /reads (\S+), then/.exec(ask.err)?.[1];
+    expect(at).toBeDefined();
+    const text = fs.readFileSync(at!, 'utf8');
+    expect([own(section(text, 'Current hunks')), own(section(text, 'Reviewed hunks'))]).toEqual([40, 40]);
+    expect(text).toContain('+exports.v3 = 3 + 7 + 1000;');
+    const big = spliced(120);
+    expect([big.status, big.out.trim().split('\n')[0], big.err.includes('lib/game.js (too large for the scoped review: over 200 lines in a section)')]).toEqual([EXIT.refused, 'CARRY: refused (RECEIPT_CARRY_PRODUCT_CHANGED)', true]);
   });
 });

@@ -2,29 +2,15 @@
  * GSTA-167 calls PR 2: the staged pass manifest (lib/review-pass.ts), its bin commands, and the
  * checked-in Capy pass program (lib/capy-review-pass.js) run against a fake host whose shell is real.
  */
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import { promptHash, sectionTexts, withWorkspace, workspaceParagraph, workspaceStep } from '../lib/review-brief';
-import { CHUNK_CHARS, PARENT_ONLY_QA, buildManifest, chunkCount, chunkOf, markReader, renderStage, specialistFindings, type Manifest } from '../lib/review-pass';
-import type { Dispatch } from '../lib/review-depth';
-
-const ROOT = path.resolve(import.meta.dir, '..');
-const BIN = path.join(ROOT, 'bin');
-const texts = sectionTexts(ROOT);
-const SHA = 'a'.repeat(40);
-const spec = (name: string, exclude: string[] = []): Dispatch => ({ role: 'specialist', name, effort: 'full', exclude });
-
-function tmp(prefix: string) { return fs.mkdtempSync(path.join(os.tmpdir(), prefix)); }
-function manifest(dispatches: Dispatch[], o: Partial<Parameters<typeof buildManifest>[0]> = {}): Manifest {
-  const out = tmp('rp-out-');
-  const root = tmp('rp-root-');
-  fs.writeFileSync(path.join(root, 'package.json'), '{}');
-  return buildManifest({ pass: 'p1', out, ledger: path.join(out, 'ledger.jsonl'), base: 'main', diffBase: SHA, root, checklistRoot: ROOT, dispatches, next: 'full', planLines: [], ...o });
-}
-const collectAll = (m: Manifest, stage: string) => { for (const r of m.readers.filter(x => x.stage === stage)) { markReader(m, r.reader, 'intent'); markReader(m, r.reader, 'created', { path: '9' }); markReader(m, r.reader, 'collected'); } };
+import { promptHash } from '../lib/review-brief';
+import { CHUNK_CHARS, chunkCount, chunkOf, markReader, renderStage, specialistFindings, type Manifest } from '../lib/review-pass';
+import { FIXTURE_MARKER } from '../lib/fixture-marker';
+import { SPECIALISTS } from '../lib/review-depth';
+import { ROOT, BIN, texts, SHA, spec, tmp, manifest, collectAll, writeManifestFile, repo, treeLine, host, PROGRAM, AsyncFunction, runPass, bin } from './helpers/review-pass-harness';
 
 describe('pass manifest', () => {
   test('stages follow the plan: specialists, Red Team, voices; batched light depth keeps its checklists and exclusions; a fix-check needs its files', () => {
@@ -94,20 +80,23 @@ describe('pass manifest', () => {
     expect(() => renderStage(d, 'specialists', texts, () => '')).toThrow(/cannot read audit\/plan's prompt file/);
   });
 
-  test('a brief over 1 MiB with invalid UTF-8 in its diff travels in bounded chunks that rejoin to the rendered sha', () => {
-    const m = manifest([{ role: 'outside-voice', name: 'outside-voice', effort: 'host', exclude: [] }]);
-    const diff = Buffer.concat([Buffer.from('+line \u00e9\n'.repeat(90_000)), Buffer.from([0xff, 0xfe, 0x0a]), Buffer.from('+"quoted" \\ back\n'.repeat(20_000))]).toString('utf8');
-    renderStage(m, 'voices', texts, () => diff);
+  // The outside voice now reads its diff from a file (test/review-depth-lean.test.ts), so a large brief here is an audit
+  // reader's prompt file carrying the same bytes.
+  test('a brief over 1 MiB with invalid UTF-8 in it travels in bounded chunks that rejoin to the rendered sha', () => {
+    const big = path.join(tmp('rp-big-'), 'plan.md');
+    fs.writeFileSync(big, Buffer.concat([Buffer.from('+line \u00e9\n'.repeat(90_000)), Buffer.from([0xff, 0xfe, 0x0a]), Buffer.from('+"quoted" \\ back\n'.repeat(20_000))]));
+    const m = manifest([], { extras: [{ name: 'plan', prompt_file: big }] });
+    renderStage(m, 'specialists', texts, () => '');
     const r = m.readers[0]!;
     const text = fs.readFileSync(r.file!, 'utf8');
     expect(Buffer.byteLength(text)).toBeGreaterThan(1024 * 1024);
     expect(r.chunks).toBe(chunkCount(text));
     let joined = '';
     for (let i = 0; i < r.chunks!; i++) {
-      const c = spawnSync(path.join(BIN, 'gstack-review-dispatch'), ['chunk', '--manifest', writeManifestFile(m), '--reader', 'outside-voice', '--index', String(i)], { encoding: 'utf8', timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
+      const c = spawnSync(path.join(BIN, 'gstack-review-dispatch'), ['chunk', '--manifest', writeManifestFile(m), '--reader', 'audit/plan', '--index', String(i)], { encoding: 'utf8', timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
       expect(c.status, c.stderr).toBe(0);
       const [head, body] = c.stdout.split('\n');
-      expect(head).toBe('BRIEF_CHUNK: reader=outside-voice index=' + i + ' of=' + r.chunks + ' sha256=' + r.sha256);
+      expect(head).toBe('BRIEF_CHUNK: reader=audit/plan index=' + i + ' of=' + r.chunks + ' sha256=' + r.sha256);
       expect(Buffer.byteLength(body!)).toBeLessThan(1024 * 1024);
       joined += JSON.parse(body!);
     }
@@ -116,87 +105,6 @@ describe('pass manifest', () => {
     expect(chunkOf(text, 0).length).toBe(CHUNK_CHARS);
   });
 });
-
-function writeManifestFile(m: Manifest): string {
-  const f = path.join(m.out, 'pass-manifest.json');
-  fs.writeFileSync(f, JSON.stringify(m));
-  return f;
-}
-
-/** A repository on a feature branch with enough runtime lines for a full plan. */
-function repo(): { dir: string; env: NodeJS.ProcessEnv } {
-  const dir = tmp('rp-repo-');
-  const env = { ...process.env, PATH: BIN + path.delimiter + process.env.PATH, GSTACK_STATE_ROOT: path.join(dir, '.state'), GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
-  const sh = (c: string) => { const r = spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 }); if (r.status !== 0) throw new Error(r.stderr); };
-  sh("git init -q -b main && echo '{}' > package.json && mkdir src && echo 'export const a = 1;' > src/a.ts && echo .state > .gitignore && git add -A && git commit -qm base && git checkout -qb feat");
-  sh('for i in $(seq 1 80); do echo "export const v$i = $i;" >> src/a.ts; done && git commit -qam feat');
-  return { dir, env };
-}
-
-interface Sub { title: string; prompt: string; status: string; polls: number; model?: unknown; summary?: string; late?: boolean }
-/** A fake Capy host: the shell is real (the repository's bins), subagents are scripted. */
-const cleanReply = (title: string) => (title.endsWith('outside-voice') ? 'Recommendation: ship as-is because no finding survived' : 'NO FINDINGS');
-/** The REVIEWED_TREE line a reader prints from dir (its brief's checkout when it follows the workspace paragraph); '' outside a checkout. */
-function treeLine(dir: string): string {
-  if (!dir) return '';
-  const git = (a: string[]) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', timeout: 30_000 });
-  const tree = git(['rev-parse', 'HEAD^{tree}']), top = git(['rev-parse', '--show-toplevel']);
-  return tree.status === 0 && top.status === 0 ? `REVIEWED_TREE: ${tree.stdout.trim()} ${top.stdout.trim()}\n` : '';
-}
-const briefDir = (prompt: string) => /Workspace: the checkout under review is (.+?)\. Your shell and file tools/.exec(prompt)?.[1] ?? '';
-function host(dir: string, env: NodeJS.ProcessEnv, o: { output?: (title: string) => string; reportFrom?: (title: string) => string; fail?: (title: string) => boolean; reject?: (title: string) => boolean; createThrows?: (title: string) => 'before' | 'after' | undefined; pollsToFinish?: number; lateSummary?: boolean } = {}) {
-  let clock = 0;
-  const subs = new Map<string, Sub>();
-  const creates: Sub[] = [];
-  const starts: number[][] = [];
-  const reply = (s: Sub) => treeLine(o.reportFrom?.(s.title) ?? briefDir(s.prompt)) + (o.output?.(s.title) ?? cleanReply(s.title));
-  const advance = () => {
-    for (const s of subs.values()) {
-      if (s.late && !s.summary) { s.summary = reply(s); continue; }
-      if (s.status !== 'working') continue;
-      if (++s.polls < (o.pollsToFinish ?? 1)) continue;
-      if (o.fail?.(s.title)) s.status = 'failed';
-      else if (o.lateSummary && !s.late) { s.status = 'done'; s.late = true; }
-      else { s.status = 'done'; s.summary = reply(s); }
-    }
-  };
-  const tools = {
-    capy: {
-      bash: async ({ command }: { command: string }) => {
-        const r = spawnSync('bash', ['-c', command], { cwd: dir, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 64 * 1024 * 1024 });
-        return { exit_code: r.status ?? 1, output: (r.stdout ?? '') + (r.stderr ?? '') };
-      },
-      write: async ({ path: p, content }: { path: string; content: string }) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, content); return { path: p }; },
-    },
-    subagent: {
-      create: async ({ tasks, start }: { tasks: Array<{ title: string; prompt: string }>; start: { machine: string; model?: unknown } }) => {
-        const t = tasks[0]!;
-        const mode = o.createThrows?.(t.title);
-        if (mode === 'before') throw new Error('create lost before it ran');
-        expect(start.machine).toBe('shared');
-        const index = subs.size + 1;
-        const rejected = !!o.reject?.(t.title) && !creates.some(c => c.title === t.title);
-        const s: Sub = { title: t.title, prompt: t.prompt, status: rejected ? 'draft' : 'working', polls: 0, model: start.model };
-        subs.set(String(index), s);
-        creates.push(s);
-        if (mode === 'after') throw new Error('create result lost');
-        return { tasks: [{ index, title: t.title }], ...(rejected ? { rejected: [{ index, error: 'cap' }] } : {}) };
-      },
-      start: async ({ indices, model }: { indices: number[]; model?: unknown }) => { starts.push(indices); for (const i of indices) { const s = subs.get(String(i))!; s.status = 'working'; if (model) s.model = model; } return { started: indices.map(index => ({ index })), rejected: [] }; },
-      list: async () => { advance(); return { tasks: [...subs].map(([p, s]) => ({ path: p, title: s.title, status: s.status })), total: subs.size }; },
-      get: async ({ path: p }: { path: string }) => ({ path: p, status: subs.get(p)!.status, summary: subs.get(p)!.summary }),
-    },
-    thread: { get: async () => ({ cost: { tokens: 1000 + clock, credits: 1 + clock / 1000 } }) },
-  };
-  return { tools, subs, creates, starts, sleep: async (ms: number) => { clock += ms; }, now: async () => 1_000_000 + clock };
-}
-
-const PROGRAM = fs.readFileSync(path.join(ROOT, 'lib/capy-review-pass.js'), 'utf8');
-const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor as new (...a: string[]) => (...v: unknown[]) => Promise<string>;
-async function runPass(h: ReturnType<typeof host>, input: Record<string, unknown>): Promise<string> {
-  return new AsyncFunction('tools', 'sleep', 'now', 'input', PROGRAM)(h.tools, h.sleep, h.now, { startedAt: await h.now(), laneModel: 'anthropic/claude-opus-5-5', ...input });
-}
-const bin = (dir: string, env: NodeJS.ProcessEnv, a: string[]) => spawnSync(path.join(BIN, 'gstack-review-dispatch'), a, { cwd: dir, env, encoding: 'utf8', timeout: 60_000 });
 
 describe('the targeted reader in a pass (GST-257 on main)', () => {
   // Value: protects=a pass whose plan dispatches the targeted reader stages it with Step 11's voices on the merge base, its brief byte for byte the render CLI's, and its ledger row carrying the classes, rules, brief and patch the receipt's review_targeted record reads; fails_when=the manifest refuses or drops the targeted role, renders it on another base, or writes a rendered row verify --targeted-out cannot use;
@@ -233,6 +141,27 @@ describe('the targeted reader in a pass (GST-257 on main)', () => {
   }, 180_000);
 });
 
+describe('the targeted-only read in the Capy pass program (GST-1598, GST-1607)', () => {
+  // Value: protects=a NEXT: targeted manifest driven through the checked-in pass program runs its one targeted reader (voices stage)
+  //   and ends on NEXT: judge; fails_when=the program runs only first, specialists and red-team for a targeted manifest, so it creates
+  //   no reader (lib/capy-review-pass.js activated voices only for fix-check); seam=lib/capy-review-pass.js stage selection;
+  //   no_claim=what the reader finds
+  test('a targeted-only manifest creates the one targeted reader', async () => {
+    const { dir, env } = repo();
+    const sh = (c: string) => { const r = spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout; };
+    sh("printf 'export const spendCapUsd = 25;\\n' > src/billing.ts && git add -A && git commit -qm money");
+    const read = sh('git rev-parse HEAD').trim();
+    const plan = spawnSync(path.join(BIN, 'gstack-review-plan'), ['--base', 'main', '--gate-tagged', '0', '--json'], { cwd: dir, env, encoding: 'utf8', timeout: 60_000, maxBuffer: 64 * 1024 * 1024 });
+    const ran = JSON.parse(plan.stdout).targeted.targeted_patch_id as string;
+    sh("mkdir -p changelog.d && echo '- Each PR eval run now costs about $4.20.' > changelog.d/cost.md && git add -A && git commit -qm claim");
+    const h = host(dir, env);
+    const res = await runPass(h, { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'td1p1', planFlags: ['--gate-tagged', '0', '--pass', '2', '--last', 'full', '--range-base', read, '--targeted-ran', ran] });
+    expect(res).toContain('NEXT: targeted');
+    expect(h.creates.map(c => c.title)).toEqual(['ship td1p1 targeted']);
+    expect(res).toContain('NEXT: judge');
+  }, 180_000);
+});
+
 describe('a large diff (GST-507)', () => {
   // Value: protects=a pass on a results PR with thousands of files reads gstack-review-plan's whole JSON plan through the pipe and stages its readers; fails_when=either bin exits before its stdout drains, so the plan JSON arrives cut short and pass dies on JSON.parse;
   //   why_new=HARN-1 hit it on a 4,000-file receipt tree (a 1.39 MB plan); seam=none; no_claim=what reviewers read on a large diff (GST-508)
@@ -250,536 +179,6 @@ describe('a large diff (GST-507)', () => {
     expect(p.status, p.stdout + p.stderr).toBe(0);
     expect(p.stdout).toMatch(/^MANIFEST: file=.* pass=big-p1 readers=[1-9]/m);
   }, 300_000);
-});
-
-describe('Capy pass program (fake host, real bins)', () => {
-  test('gstack-review-dispatch program serves the checked-in file verbatim with its sha', () => {
-    const r = spawnSync(path.join(BIN, 'gstack-review-dispatch'), ['program'], { encoding: 'utf8', timeout: 30_000 });
-    const [head, body] = r.stdout.split('\n');
-    expect(head).toBe('PROGRAM: v1 sha256=' + promptHash(PROGRAM) + ' bytes=' + Buffer.byteLength(PROGRAM));
-    expect(JSON.parse(body!)).toBe(PROGRAM);
-  });
-
-  test('one pass: specialists, then the Red Team on their collected lines; every prompt is the rendered brief; the ledger verifies clean', async () => {
-    const { dir, env } = repo();
-    const out = path.join(dir, '.state/run/p1');
-    const h = host(dir, env, { output: t => (t.endsWith('specialist-batched') ? 'High: src/a.ts:3 the export is untested' : 'NO FINDINGS') });
-    const medium = { model_id: 'anthropic/claude-opus-5-5', reasoning_mode: 'medium' };
-    const res = await runPass(h, { base: 'main', out, pass: 'x1p1', planFlags: ['--depth-floor', 'full'], models: { specialist: medium, 'red-team': medium } });
-    expect(h.creates.every(c => JSON.stringify(c.model) === JSON.stringify(medium))).toBe(true);
-    expect(res).toContain('NEXT: judge (Phase 4)');
-    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')) as Manifest;
-    const active = m.readers.filter(r => r.stage !== 'voices');
-    expect(h.creates.map(c => c.title)).toEqual(active.map(r => r.title));
-    expect(h.creates.at(-1)!.title).toBe('ship x1p1 red-team');
-    for (const r of active) expect(h.creates.find(c => c.title === r.title)!.prompt).toBe(fs.readFileSync(r.file!, 'utf8'));
-    expect(h.creates.at(-1)!.prompt).toContain('the export is untested');
-    expect(active.every(r => r.state === 'collected')).toBe(true);
-    const merged = fs.readFileSync(m.merged, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { id: string; label: string });
-    fs.writeFileSync(path.join(out, 'judged.jsonl'), merged.map(l => JSON.stringify({ id: l.id, severity: l.label }) + '\n').join(''));
-    expect(bin(dir, env, ['judge', '--ledger', m.ledger, '--merged', m.merged, '--judged', path.join(out, 'judged.jsonl')]).status).toBe(0);
-    const v = bin(dir, env, ['verify', '--ledger', m.ledger]);
-    expect(v.stdout).toContain('VERIFY: clean briefs=' + active.length);
-  }, 180_000);
-
-  test('a pass past its 200 s window returns NEXT: poll and the rerun resumes without creating any reader twice', async () => {
-    const { dir, env } = repo();
-    const out = path.join(dir, '.state/run/p1');
-    const h = host(dir, env, { pollsToFinish: 30 });
-    const first = await runPass(h, { base: 'main', out, pass: 'x2p1', planFlags: ['--depth-floor', 'full'], logStart: ['review'] });
-    expect(first).toContain('NEXT: poll');
-    expect(first).toMatch(/REVIEW_LOG_START: review token=\S+/);
-    expect(first).toMatch(/RUNNING: specialist-batched state=created path=1/);
-    const created = h.creates.length;
-    let res = '';
-    for (let i = 0; i < 6 && !res.includes('NEXT: judge'); i++) res = await runPass(h, { base: 'main', out, pass: 'x2p1', planFlags: ['--depth-floor', 'full'], logStart: ['review'] });
-    expect(res).toContain('NEXT: judge');
-    expect(res).not.toContain('REVIEW_PLAN:');
-    expect(res).not.toContain('REVIEW_LOG_START:');
-    expect(new Set(h.creates.map(c => c.title)).size).toBe(h.creates.length);
-    expect(h.creates.length).toBe(created + 1);
-  }, 240_000);
-
-  test('a create whose result was lost is reconciled by title on resume; a create that never ran stops the pass as ambiguous', async () => {
-    const { dir, env } = repo();
-    let lost = true;
-    const h = host(dir, env, { createThrows: t => (t.endsWith('specialist-batched') && lost ? (lost = false, 'after') : undefined) });
-    const input = { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x3p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, input)).toContain('STOP: pass program error: create result lost');
-    expect(await runPass(h, input)).toContain('NEXT: judge');
-    expect(h.creates.filter(c => c.title === 'ship x3p1 specialist-batched')).toHaveLength(1);
-
-    const b = repo();
-    const h2 = host(b.dir, b.env, { createThrows: t => (t.endsWith('specialist-batched') ? 'before' : undefined) });
-    const input2 = { ...input, out: path.join(b.dir, '.state/run/p1'), pass: 'x4p1' };
-    expect(await runPass(h2, input2)).toContain('create lost before it ran');
-    const again = await runPass(h2, input2);
-    expect(again).toContain('STOP: specialist-batched was being created when the last program ended and 0 subagents carry its title');
-  }, 240_000);
-
-  test('a failed reader stops the pass before the Red Team; a reader refused at the cap is queued and started later', async () => {
-    const { dir, env } = repo();
-    const h = host(dir, env, { fail: t => t.endsWith('specialist-batched') });
-    const res = await runPass(h, { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x5p1', planFlags: ['--depth-floor', 'full'] });
-    expect(res).toMatch(/STOP: specialist-batched \(subagent \d+\) failed/);
-    expect(h.creates.some(c => c.title.endsWith('red-team'))).toBe(false);
-
-    const b = repo();
-    const h2 = host(b.dir, b.env, { reject: t => t.endsWith('specialist-batched') });
-    const res2 = await runPass(h2, { base: 'main', out: path.join(b.dir, '.state/run/p1'), pass: 'x6p1', planFlags: ['--depth-floor', 'full'] });
-    expect(res2).toContain('DISPATCHED: specialist-batched path=1 queued');
-    expect(res2).toContain('NEXT: judge');
-    expect(h2.starts).toEqual([[1]]);
-  }, 240_000);
-
-  test('Step 11 voices run from the same manifest; the outside voice needs a model of another family', async () => {
-    const { dir, env } = repo();
-    const out = path.join(dir, '.state/run/p1');
-    const h = host(dir, env);
-    const base = { base: 'main', out, pass: 'x7p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, base)).toContain('NEXT: judge (Phase 4)');
-    expect(await runPass(h, { ...base, stage: 'voices', laneModel: undefined })).toContain("STOP: the outside voice needs input.models['outside-voice']");
-    expect(h.creates.some(c => c.title.startsWith('ship x7p1 ') && /adversarial|outside/.test(c.title))).toBe(false);
-    const models = { 'outside-voice': { model_id: 'openai/gpt-6.1-sol' }, 'adversarial-native': { model_id: 'anthropic/claude-opus-5-5', reasoning_mode: 'high' } };
-    expect(await runPass(h, { ...base, stage: 'voices', models })).toContain('NEXT: judge the voices');
-    expect(h.creates.find(c => c.title === 'ship x7p1 outside-voice')!.model).toEqual(models['outside-voice']);
-    expect(h.creates.find(c => c.title === 'ship x7p1 adversarial-native')!.model).toEqual(models['adversarial-native']);
-  }, 240_000);
-
-  // Value: protects=Step 11's outside voice is never the native voice's or the lane's model family; fails_when=the STOP checks only that some model was given (lib/capy-review-pass.js before GSTA-167 PR B), so a Claude outside voice beside a Claude native voice runs as "outside";
-  //   why_new=GSTA-167 plan R2 (autoplan-20261031135232); seam=none; no_claim=which family pairs find more
-  test('a same-family explicit outside voice STOPs before either voice is created', async () => {
-    const { dir, env } = repo();
-    const h = host(dir, env);
-    const base = { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x14p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, base)).toContain('NEXT: judge (Phase 4)');
-    expect(await runPass(h, { ...base, stage: 'voices', models: { 'outside-voice': { model_id: 'anthropic/claude-sonnet-5-5', reasoning_mode: 'medium' } } }))
-      .toContain("STOP: the outside voice anthropic/claude-sonnet-5-5 is the anthropic family, the same as the lane model; Step 11 needs input.models['outside-voice'] from another family");
-    expect(await runPass(h, { ...base, stage: 'voices', models: { 'outside-voice': { model_id: 'openai/gpt-6.1-sol', reasoning_mode: 'medium' }, 'adversarial-native': { model_id: 'openai/gpt-6-astra', reasoning_mode: 'high' } } }))
-      .toContain('STOP: the outside voice openai/gpt-6.1-sol is the openai family, the same as the native voice');
-    expect(h.creates.some(c => /^ship x14p1 (adversarial-native|outside-voice)$/.test(c.title))).toBe(false);
-  }, 240_000);
-
-  // Value: protects=a Step 11 rerun on one manifest keeps refusing a same-family outside voice, including one queued at the subagent cap that tools.subagent.start would pick up; fails_when=the family check runs only on the first render, so a resumed or queued voice starts unchecked;
-  //   why_new=GSTA-167 plan R2; seam=none; no_claim=the host's cap timing
-  test('a Step 11 rerun on one manifest still refuses a same-family outside voice, rendered or queued', async () => {
-    const same = { 'outside-voice': { model_id: 'anthropic/claude-sonnet-5-5', reasoning_mode: 'medium' } };
-    const refused = /STOP: the outside voice anthropic\/claude-sonnet-5-5 is the anthropic family/;
-    const { dir, env } = repo();
-    const h = host(dir, env);
-    const base = { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x15p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, base)).toContain('NEXT: judge (Phase 4)');
-    expect(await runPass(h, { ...base, stage: 'voices', models: same })).toMatch(refused);
-    expect(await runPass(h, { ...base, stage: 'voices', models: same })).toMatch(refused);
-    expect(h.creates.some(c => /^ship x15p1 (adversarial-native|outside-voice)$/.test(c.title))).toBe(false);
-
-    const b = repo();
-    const h2 = host(b.dir, b.env, { reject: t => t.endsWith('outside-voice') });
-    const base2 = { ...base, out: path.join(b.dir, '.state/run/p1'), pass: 'x18p1' };
-    expect(await runPass(h2, base2)).toContain('NEXT: judge (Phase 4)');
-    expect(await runPass(h2, { ...base2, stage: 'voices', budgetMs: 1 })).toMatch(/DISPATCHED: outside-voice path=\d+ queued/);
-    const starts = h2.starts.length;
-    const recorded = path.join(base2.out, 'voice-models.json');
-    const kept = fs.readFileSync(recorded, 'utf8');
-    fs.rmSync(recorded);
-    expect(await runPass(h2, { ...base2, stage: 'voices', models: same })).toMatch(refused);
-    expect(h2.starts.length).toBe(starts);
-    fs.writeFileSync(recorded, kept);
-    const resumed = await runPass(h2, { ...base2, stage: 'voices', models: same });
-    expect(resumed).toContain('OUTSIDE_VOICE: openai/gpt-6.1-sol reasoning=medium as dispatched, started from the queue (certified configuration)');
-    expect(h2.creates.find(c => c.title === 'ship x18p1 outside-voice')!.model).toEqual({ model_id: 'openai/gpt-6.1-sol', reasoning_mode: 'medium' });
-  }, 300_000);
-
-  // Value: protects=a queued outside voice resumes on the models recorded when the voices were dispatched, so changed rerun inputs cannot pair it with a native voice of its own family; fails_when=the rerun's input decides the queued voice's model and the native family (outside-voice finding on #3698: two OpenAI voices started);
-  //   why_new=/ship Step 11 review of #3698; seam=none; no_claim=inputs that change between reruns on purpose
-  test('a queued outside voice resumes on its dispatched model, checked against the dispatched native family', async () => {
-    const { dir, env } = repo();
-    const h = host(dir, env, { reject: t => t.endsWith('outside-voice') });
-    const base = { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x19p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, base)).toContain('NEXT: judge (Phase 4)');
-    const first = { 'adversarial-native': { model_id: 'openai/gpt-6-astra', reasoning_mode: 'high' }, 'outside-voice': { model_id: 'google/gemini-4-argon', reasoning_mode: 'medium' } };
-    expect(await runPass(h, { ...base, stage: 'voices', models: first, budgetMs: 1 })).toMatch(/DISPATCHED: outside-voice path=\d+ queued/);
-    const res = await runPass(h, { ...base, stage: 'voices' });
-    expect(res).not.toContain('STOP:');
-    expect(res).toContain('OUTSIDE_VOICE: google/gemini-4-argon reasoning=medium as dispatched, started from the queue; outside the certified configuration');
-    expect(h.creates.find(c => c.title === 'ship x19p1 outside-voice')!.model).toEqual(first['outside-voice']);
-    expect(h.creates.find(c => c.title === 'ship x19p1 adversarial-native')!.model).toEqual(first['adversarial-native']);
-  }, 300_000);
-
-  // Value: protects=a lane whose family is unknown or not Anthropic gets no default outside voice, and an explicit one cannot skip the family check; fails_when=the pin applies to a lane it was not certified for, or an outside voice runs with nothing to compare its family to;
-  //   why_new=GSTA-167 plan R2; seam=none; no_claim=an OpenAI lane's pairing, which is uncertified
-  test('a missing lane identity STOPs the outside voice: none given, or given with nothing to compare its family to', async () => {
-    const { dir, env } = repo();
-    const h = host(dir, env);
-    const base = { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x16p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, base)).toContain('NEXT: judge (Phase 4)');
-    const none = "STOP: the outside voice needs input.models['outside-voice'] (a model of another family); none was given";
-    expect(await runPass(h, { ...base, stage: 'voices', laneModel: undefined })).toContain(none);
-    expect(await runPass(h, { ...base, stage: 'voices', laneModel: 'openai/gpt-6.1-sol' })).toContain(none);
-    expect(await runPass(h, { ...base, stage: 'voices', laneModel: undefined, models: { 'outside-voice': { model_id: 'openai/gpt-6.1-sol', reasoning_mode: 'medium' } } }))
-      .toContain('STOP: the outside voice openai/gpt-6.1-sol cannot be checked against another family: neither input.laneModel nor a native voice model was given');
-    expect(await runPass(h, { ...base, stage: 'voices', models: { 'outside-voice': { model_id: 'claude-sonnet-5-5' } } }))
-      .toContain('STOP: the outside voice claude-sonnet-5-5 has no provider prefix, so its family cannot be checked');
-    expect(await runPass(h, { ...base, stage: 'voices', models: { 'outside-voice': { model_id: 'Anthropic/claude-sonnet-5-5' } } }))
-      .toContain('STOP: the outside voice Anthropic/claude-sonnet-5-5 is the anthropic family, the same as the lane model');
-    expect(await runPass(h, { ...base, stage: 'voices', laneModel: 'claude-opus-5-5', models: { 'outside-voice': { model_id: 'openai/gpt-6.1-sol' } } }))
-      .toContain('STOP: the outside voice openai/gpt-6.1-sol cannot be checked against another family: the lane model claude-opus-5-5 has no provider prefix and no native voice model was given');
-    expect(h.creates.some(c => /^ship x16p1 (adversarial-native|outside-voice)$/.test(c.title))).toBe(false);
-  }, 240_000);
-
-  const certified = { model_id: 'openai/gpt-6.1-sol', reasoning_mode: 'medium' };
-  async function voicesRun(dir: string, env: NodeJS.ProcessEnv, sub: string, models?: Record<string, unknown>) {
-    const out = path.join(dir, '.state/run', sub);
-    const h = host(dir, env);
-    const base = { base: 'main', out, pass: 'x17p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, base)).toContain('NEXT: judge (Phase 4)');
-    const res = await runPass(h, { ...base, stage: 'voices', ...(models ? { models } : {}) });
-    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')) as Manifest;
-    for (const r of m.readers) expect(h.creates.find(c => c.title === r.title)!.prompt).toBe(fs.readFileSync(r.file!, 'utf8'));
-    const shas = Object.fromEntries(h.creates.map(c => [c.title, promptHash(c.prompt.split(out).join('<out>'))]));
-    return { res, shas, models: Object.fromEntries(h.creates.map(c => [c.title, c.model])) };
-  }
-
-  // Value: protects=an Anthropic lane's Step 11 gets the certified outside voice (openai/gpt-6.1-sol at medium, as rounds 3-6 and A3668 ran) without naming it, and every brief goes out byte for byte as it does with that model named; fails_when=the lane must pick the outside voice (gpt-6-astra in 6c/7e/8g), or the pin changes any reader's brief or another reader's model;
-  //   why_new=GSTA-167 plan R2; seam=none; no_claim=the certified pair's recall, which arm-L6 measured
-  test('an anthropic lane defaults the outside voice to the certified model, with every brief byte-identical to naming it', async () => {
-    const { dir, env } = repo();
-    const pinned = await voicesRun(dir, env, 'pin');
-    expect(pinned.res).toContain('OUTSIDE_VOICE: openai/gpt-6.1-sol reasoning=medium default for an anthropic lane (certified configuration)');
-    expect(pinned.res).toContain('NEXT: judge the voices');
-    expect(pinned.models['ship x17p1 outside-voice']).toEqual(certified);
-    const named = await voicesRun(dir, env, 'named', { 'outside-voice': certified });
-    expect(named.res).toContain('OUTSIDE_VOICE: openai/gpt-6.1-sol reasoning=medium given (certified configuration)');
-    expect(named.shas).toEqual(pinned.shas);
-    expect(named.models).toEqual(pinned.models);
-  }, 300_000);
-
-  // Value: protects=an explicit cross-family override is accepted but its pass output says it is outside the certified configuration; fails_when=a changed outside-voice model or reasoning passes silently as if certified;
-  //   why_new=GSTA-167 plan R2; seam=none; no_claim=the uncertified configuration's recall
-  test('an explicit outside-voice override with changed reasoning runs and is recorded as uncertified, other briefs unchanged', async () => {
-    const { dir, env } = repo();
-    const high = { model_id: 'openai/gpt-6.1-sol', reasoning_mode: 'high' };
-    const over = await voicesRun(dir, env, 'over', { 'outside-voice': high });
-    expect(over.res).toContain('OUTSIDE_VOICE: openai/gpt-6.1-sol reasoning=high given; outside the certified configuration (openai/gpt-6.1-sol at medium beside an anthropic lane)');
-    expect(over.res).toContain('NEXT: judge the voices');
-    expect(over.models['ship x17p1 outside-voice']).toEqual(high);
-    const named = await voicesRun(dir, env, 'named', { 'outside-voice': certified });
-    expect(over.shas).toEqual(named.shas);
-    for (const t of Object.keys(named.models)) if (t !== 'ship x17p1 outside-voice') expect(over.models[t]).toEqual(named.models[t]);
-  }, 300_000);
-
-  test('an audit reader marked first settles before any specialist starts; its output is returned, never merged', async () => {
-    const { dir, env } = repo();
-    const out = path.join(dir, '.state/run/p1');
-    fs.mkdirSync(out, { recursive: true });
-    fs.writeFileSync(path.join(out, 'coverage.prompt.md'), 'Run Step 7 as written.\n');
-    fs.writeFileSync(path.join(out, 'extras.json'), JSON.stringify([{ name: 'coverage', prompt_file: path.join(out, 'coverage.prompt.md'), first: true, model: { model_id: 'anthropic/claude-sonnet-5-5', reasoning_mode: 'low' } }]));
-    const h = host(dir, env, { output: t => (t.endsWith('audit/coverage') ? 'Coverage: 80% (one test added)' : 'NO FINDINGS') });
-    const res = await runPass(h, { base: 'main', out, pass: 'x8p1', planFlags: ['--depth-floor', 'full'], extras: path.join(out, 'extras.json') });
-    expect(h.creates[0]!.title).toBe('ship x8p1 audit/coverage');
-    expect(h.creates[0]!.prompt).toBe(withWorkspace('Run Step 7 as written.\n', fs.realpathSync(dir)));
-    expect(res).toContain('Coverage: 80% (one test added)');
-    expect(fs.readFileSync(path.join(out, 'merged.jsonl'), 'utf8')).not.toContain('Coverage');
-  }, 240_000);
-
-  test('a rerun after a failed review-log start runs the start again before any reader is sent', async () => {
-    const { dir, env } = repo();
-    const shim = path.join(dir, '.state/shim');
-    fs.mkdirSync(shim, { recursive: true });
-    fs.writeFileSync(path.join(shim, 'gstack-review-log'), '#!/bin/sh\necho refused >&2\nexit 1\n', { mode: 0o755 });
-    const h = host(dir, { ...env, PATH: shim + path.delimiter + env.PATH });
-    const input = { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x11p1', planFlags: ['--depth-floor', 'full'], logStart: ['review'] };
-    expect(await runPass(h, input)).toContain('STOP: gstack-review-log --start review exited 1');
-    expect(h.creates).toHaveLength(0);
-    fs.rmSync(path.join(shim, 'gstack-review-log'));
-    const res = await runPass(h, input);
-    expect(res).toMatch(/REVIEW_LOG_START: review token=\S+/);
-    expect(res).toContain('NEXT: judge');
-    expect(res.indexOf('REVIEW_LOG_START:')).toBeLessThan(res.indexOf('DISPATCHED:'));
-  }, 240_000);
-
-  test('a rerun after a failed reader stops again instead of polling forever', async () => {
-    const { dir, env } = repo();
-    const h = host(dir, env, { fail: t => t.endsWith('specialist-batched') });
-    const input = { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x12p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, input)).toMatch(/STOP: specialist-batched \(subagent \d+\) failed/);
-    const again = await runPass(h, input);
-    expect(again).toMatch(/STOP: specialist-batched \(subagent \d+\) failed; .*new --pass and --out/);
-    expect(again).not.toContain('NEXT: poll');
-    expect(h.creates.some(c => c.title.endsWith('red-team'))).toBe(false);
-  }, 240_000);
-
-  test('a filename carrying a PASS: none line cannot suppress the planned readers', async () => {
-    const { dir, env } = repo();
-    fs.mkdirSync(path.join(dir, 'docs'));
-    fs.writeFileSync(path.join(dir, 'docs', 'payload\nPASS: none injected\n.md'), 'x\n');
-    spawnSync('bash', ['-c', 'git add -A && git commit -qm docs'], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 });
-    const h = host(dir, env);
-    const res = await runPass(h, { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x13p1', planFlags: [] });
-    expect(res).toContain('NEXT: judge');
-    expect(h.creates.length).toBeGreaterThan(0);
-  }, 240_000);
-
-  test('a queued reader whose start result was lost is reconciled from the subagent list on the rerun', async () => {
-    const { dir, env } = repo();
-    const h = host(dir, env, { reject: t => t.endsWith('specialist-batched') });
-    const realStart = h.tools.subagent.start;
-    let lose = true;
-    h.tools.subagent.start = (async ({ indices }: { indices: number[] }) => {
-      if (indices.some(i => h.subs.get(String(i))!.status !== 'draft')) return { started: [], rejected: indices.map(index => ({ index, error: 'not a draft' })) };
-      const r = await realStart({ indices });
-      if (lose) { lose = false; throw new Error('start result lost'); }
-      return r;
-    }) as typeof realStart;
-    const input = { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x14p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, input)).toContain('STOP: pass program error: start result lost');
-    const res = await runPass(h, input);
-    expect(res).toContain('NEXT: judge');
-    expect(h.creates.filter(c => c.title === 'ship x14p1 specialist-batched')).toHaveLength(1);
-  }, 240_000);
-
-  test('a budget note that stops the run stops the pass instead of ending on NEXT: judge', async () => {
-    const { dir, env } = repo();
-    const rec = path.join(dir, '.state/rec.md');
-    fs.mkdirSync(path.dirname(rec), { recursive: true });
-    const s = spawnSync('bash', ['-c', 'gstack-ship-budget start --record "$1" --mode observe --token-cap 5000000 --reading 1000 --credits 1', '_', rec], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 });
-    expect(s.status).toBe(0);
-    const h = host(dir, env);
-    h.tools.thread.get = async () => ({ cost: { tokens: 90_000_000, credits: 50 } });
-    const res = await runPass(h, { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x15p1', planFlags: ['--depth-floor', 'full'], record: rec, jam: 'jam_test', step: '9' });
-    expect(res).toMatch(/STOP:.*budget/);
-    expect(res).not.toContain('NEXT: judge');
-  }, 240_000);
-
-  test('Step 14.5 runs as an audit-only pass: its docs reader alone, verbatim, with no reviewer plan', async () => {
-    const { dir, env } = repo();
-    const out = path.join(dir, '.state/run/docs');
-    fs.mkdirSync(out, { recursive: true });
-    fs.writeFileSync(path.join(out, 'docs.prompt.md'), 'Run Step 14.5 as written.\n');
-    const extras = [{ name: 'docs', prompt_file: path.join(out, 'docs.prompt.md'), first: true }];
-    const h = host(dir, env, { output: t => (t.endsWith('audit/docs') ? 'DOCS: README updated' : 'NO FINDINGS') });
-    const res = await runPass(h, { base: 'main', out, pass: 'x16docs', step: '14.5', extras });
-    expect(h.creates.map(c => c.title)).toEqual(['ship x16docs audit/docs']);
-    expect(h.creates[0]!.prompt).toBe(withWorkspace('Run Step 14.5 as written.\n', fs.realpathSync(dir)));
-    expect(res).toContain('DOCS: README updated');
-    expect(res).toContain('NEXT: apply the docs audit (Step 14.5)');
-    expect(bin(dir, env, ['pass', '--base', 'main', '--out', path.join(dir, '.state/run/d2'), '--pass', 'x16b', '--audit-only']).status).not.toBe(0);
-  }, 240_000);
-
-  test('Step 11 notes its own growth from its first dispatch, not from the pass\'s starting reading', async () => {
-    const { dir, env } = repo();
-    const rec = path.join(dir, '.state/rec.md');
-    fs.mkdirSync(path.dirname(rec), { recursive: true });
-    expect(spawnSync('bash', ['-c', 'gstack-ship-budget start --record "$1" --mode observe --reading 1000 --credits 1', '_', rec], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 }).status).toBe(0);
-    const h = host(dir, env, { pollsToFinish: 3 });
-    const get = h.tools.thread.get;
-    let last = 0;
-    h.tools.thread.get = async () => { const r = await get(); last = r.cost.tokens; return r; };
-    const out = path.join(dir, '.state/run/p1');
-    const base = { base: 'main', out, pass: 'x17p1', planFlags: ['--depth-floor', 'full'], record: rec, jam: 'jam_test' };
-    expect(await runPass(h, { ...base, step: '9' })).toContain('NEXT: judge (Phase 4)');
-    const models = { 'outside-voice': { model_id: 'openai/gpt-6.1-sol' }, 'adversarial-native': { model_id: 'anthropic/claude-opus-5-5', reasoning_mode: 'high' } };
-    const res = await runPass(h, { ...base, step: '11', stage: 'voices', models });
-    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8'));
-    expect(m.before_voices.tokens).toBeGreaterThan(m.before.tokens);
-    const note = res.split('\n').find(l => l.startsWith('NOTE: '))!;
-    expect(Number(note.match(/readers_tokens=(\d+)/)![1])).toBe(last - m.before_voices.tokens);
-  }, 240_000);
-
-  test('effort=medium readers run the lane model at medium reasoning; without laneModel or models the pass stops before creating any', async () => {
-    const { dir, env } = repo();
-    const h = host(dir, env);
-    const base = { base: 'main', out: path.join(dir, '.state/run/p1'), pass: 'x11p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, { ...base, laneModel: undefined })).toMatch(/STOP: specialist\S* runs at effort=medium, which needs input.laneModel/);
-    expect(h.creates).toHaveLength(0);
-    expect(await runPass(h, base)).toContain('NEXT: judge (Phase 4)');
-    const m = JSON.parse(fs.readFileSync(path.join(base.out, 'pass-manifest.json'), 'utf8')) as Manifest;
-    for (const r of m.readers.filter(x => x.stage !== 'voices')) {
-      const want = r.effort === 'medium' ? { model_id: 'anthropic/claude-opus-5-5', reasoning_mode: 'medium' } : undefined;
-      expect(h.creates.find(c => c.title === r.title)!.model).toEqual(want);
-    }
-    expect(m.readers.some(r => r.effort === 'medium')).toBe(true);
-  }, 180_000);
-
-  // Value: protects=once Phase 2 starts the run's parts, the pass program carries the next phase's section parts in the room its own return leaves, so Phase 4 needs no read call of its own, and it never adds them to a run that did not start them; fails_when=the pass returns parts without a started run, overruns 32 KB, puts them after its NEXT line, or repeats a part a poll return already carried;
-  //   why_new=GSTA-167 calls plan C5 in code; seam=none; no_claim=how much room real reader outputs leave
-  test('a started run gets the next parts inside each poll and the finished pass, once each and before NEXT', async () => {
-    const { dir, env } = repo();
-    const out = path.join(dir, '.state/run/p1');
-    const h = host(dir, env, { pollsToFinish: 30 });
-    const input = { base: 'main', out, pass: 'x12p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, input)).not.toContain('PART: ');
-    fs.mkdirSync(path.join(dir, '.state/run/parts'), { recursive: true });
-    fs.writeFileSync(path.join(dir, '.state/run/parts/state.json'), JSON.stringify({ returned: ['review-9', 'review-9.1', 'review-red-team', 'review-9.2.1'] }));
-    const ids: string[] = [];
-    let res = '';
-    for (let i = 0; i < 8 && !res.includes('NEXT: judge'); i++) {
-      res = await runPass(h, input);
-      expect(res.length).toBeLessThanOrEqual(32000);
-      const got = [...res.matchAll(/^PART: (\S+) /gm)].map(m => m[1]!);
-      if (got.length) expect(res.lastIndexOf('PART_END: ')).toBeLessThan(res.lastIndexOf('\nNEXT: '));
-      ids.push(...got);
-    }
-    expect(res).toContain('NEXT: judge (Phase 4)');
-    expect(ids.length).toBeGreaterThan(0);
-    expect(new Set(ids).size).toBe(ids.length);
-    expect(ids[0]).toBe('plan-8.1-8.2');
-  }, 240_000);
-
-  // Value: protects=the loader's input is filled as SKILL.md reads it: extras as JSON, the checkout named by cwd, and a reader whose summary lands a tick after its done status is collected, not stopped; fails_when=extras must be a file path (replay C2-34: BRIEF_RENDER_FAILED [object Object]), the bins run in the jam's directory instead of the checkout (C2-34: a wrapper launch file), or a done reader without its summary yet stops the pass (C2-34: "finished with no output", one extra call);
-  //   why_new=replay C2-34 (GSTA-193) on PR 2; seam=none; no_claim=the host's status timing beyond one late summary
-  test('extras as JSON, the checkout as cwd, and a late summary all run through without a STOP', async () => {
-    const { dir, env } = repo();
-    const elsewhere = tmp('rp-cwd-');
-    const out = path.join(dir, '.state/run/p1');
-    fs.mkdirSync(out, { recursive: true });
-    fs.writeFileSync(path.join(out, 'plan.prompt.md'), 'Plan completion brief');
-    const h = host(elsewhere, env, { lateSummary: true });
-    const res = await runPass(h, { base: 'main', out, pass: 'x13p1', cwd: dir, planFlags: ['--depth-floor', 'full'],
-      extras: [{ name: 'plan', prompt_file: path.join(out, 'plan.prompt.md'), model: { model_id: 'anthropic/claude-haiku-5-5', reasoning_mode: 'low' } }] });
-    expect(res).not.toContain('STOP:');
-    expect(res).toContain('NEXT: judge (Phase 4)');
-    expect(h.creates.find(c => c.title === 'ship x13p1 audit/plan')!.prompt).toBe(withWorkspace('Plan completion brief', fs.realpathSync(dir)));
-  }, 180_000);
-
-  // Value: protects=Step 9.2.1's probes stay the parent's, as its section says, so QA coverage is never a subagent's refusal; fails_when=the
-  //   pass program dispatches a QA extra (C4-36, C5-36: the QA reader refused both passes, "parent-only", and the parent ran the probes after it);
-  //   why_new=extras took any prompt (GST-450); seam=the pass program; no_claim=the parent's probes themselves (DRIVER Phase 4)
-  test('a QA extra, by name or by its section\'s parent-only brief, stops the pass before any reader is created', async () => {
-    const section = fs.readFileSync(path.join(ROOT, 'ship/sections/review-army.md'), 'utf8');
-    expect(section).toContain(PARENT_ONLY_QA);
-    const brief = section.slice(section.indexOf('### Step 9.2.1'), section.indexOf('### Step 9.3'));
-    for (const [name, text] of [['qa', 'QA brief'], ['exploratory', brief]] as const) {
-      const { dir, env } = repo();
-      const out = path.join(dir, '.state/run/p1');
-      fs.mkdirSync(out, { recursive: true });
-      fs.writeFileSync(path.join(out, name + '.prompt.md'), text);
-      const h = host(dir, env);
-      const res = await runPass(h, { base: 'main', out, pass: 'x14p1', planFlags: ['--depth-floor', 'full'],
-        extras: [{ name, prompt_file: path.join(out, name + '.prompt.md'), model: { model_id: 'anthropic/claude-haiku-5-5', reasoning_mode: 'low' } }] });
-      expect([name, res.includes('STOP:'), res.includes("Step 9.2.1 is the parent's report-only discovery"), h.creates.length]).toEqual([name, true, true, 0]);
-    }
-  }, 240_000);
-
-  test('decision 3.5 runs in the program: one fix-check reader whose prompt is the render CLI brief byte for byte, sent and collected', async () => {
-    const { dir, env } = repo();
-    const out = path.join(dir, '.state/run/fc');
-    const files = path.join(dir, '.state/fc');
-    fs.mkdirSync(files, { recursive: true });
-    const fc: Record<string, string> = {};
-    for (const [k, v] of [['fix_list', '1. src/a.ts: guard v80\n'], ['hunks', 'diff --git a/src/a.ts b/src/a.ts\n+export const v81 = 81;\n'], ['tests', 'bun test: 3 pass, 0 fail\n'], ['callers', 'none\n']]) { fc[k] = path.join(files, k + '.txt'); fs.writeFileSync(fc[k]!, v!); }
-    const planFlags = ['--pass', '1', '--last', 'full', '--fixed-below'];
-    const missing = await runPass(host(dir, env), { base: 'main', out: path.join(dir, '.state/run/fc0'), pass: 'x19fc0', planFlags });
-    expect(missing).toContain('STOP: gstack-review-dispatch pass exited');
-    expect(missing).toContain('the plan dispatches a fix-check: pass needs --fix-list, --hunks and --tests');
-    const h = host(dir, env);
-    const res = await runPass(h, { base: 'main', out, pass: 'x19fc', planFlags, fixCheck: fc, logStart: ['review-fix-check'] });
-    expect(res).toMatch(/REVIEW_LOG_START: review-fix-check token=\S+/);
-    expect(res).toContain('NEXT: judge (Phase 4)');
-    expect(h.creates.map(c => c.title)).toEqual(['ship x19fc fix-check']);
-    const cli = bin(dir, env, ['render', '--role', 'fix-check', '--out', path.join(dir, '.state/cli'), '--fix-list', fc.fix_list!, '--hunks', fc.hunks!, '--tests', fc.tests!, '--callers', fc.callers!]);
-    expect(cli.status).toBe(0);
-    expect(h.creates[0]!.prompt).toBe(fs.readFileSync(path.join(dir, '.state/cli/fix-check.prompt.md'), 'utf8'));
-    expect(h.creates[0]!.prompt).toContain('You are the fix-check reviewer');
-    const v = bin(dir, env, ['verify', '--ledger', path.join(out, 'review-ledger.jsonl')]).stdout;
-    expect(v).toMatch(/^BRIEF fix-check MATCH rendered=(\w+) sent=\1$/m);
-    expect(v).toMatch(/^OUTPUT fix-check MATCH /m);
-  }, 240_000);
-
-  test('Step 11 records one start per row it logs, even when two rows share a skill (native and outside adversarial-review)', async () => {
-    const { dir, env } = repo();
-    const out = path.join(dir, '.state/run/p1');
-    const h = host(dir, env);
-    const base = { base: 'main', out, pass: 'x20p1', planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, base)).toContain('NEXT: judge (Phase 4)');
-    const models = { 'outside-voice': { model_id: 'openai/gpt-6.1-sol' }, 'adversarial-native': { model_id: 'anthropic/claude-opus-5-5', reasoning_mode: 'high' } };
-    const res = await runPass(h, { ...base, stage: 'voices', models, logStart: ['adversarial-review', 'adversarial-review'] });
-    const starts = res.split('\n').filter(l => l.startsWith('REVIEW_LOG_START: adversarial-review'));
-    expect(starts.length).toBe(2);
-    expect(new Set(starts.map(l => l.split('token=')[1])).size).toBe(2);
-    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8'));
-    expect(Object.keys(m.log_starts).sort()).toEqual(['voices:adversarial-review', 'voices:adversarial-review#2']);
-    const again = await runPass(h, { ...base, stage: 'voices', models, logStart: ['adversarial-review', 'adversarial-review'] });
-    expect(again).not.toContain('REVIEW_LOG_START:');
-  }, 240_000);
-
-  test('a repeat pass reads the range: diffBase reaches the specialists and the Red Team, byte for byte the render CLI at that base', async () => {
-    const { dir, env } = repo();
-    const sh = (c: string) => spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 });
-    const rangeBase = sh('git rev-parse HEAD').stdout.trim();
-    expect(sh('echo "export const fix = 1;" >> src/a.ts && git commit -qam fix').status).toBe(0);
-    const out = path.join(dir, '.state/run/p2');
-    const h = host(dir, env);
-    expect(await runPass(h, { base: 'main', out, pass: 'x21p2', diffBase: rangeBase, planFlags: ['--depth-floor', 'full'] })).toContain('NEXT: judge (Phase 4)');
-    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8'));
-    expect(m.diff_base).toBe(rangeBase);
-    const spec = m.readers.find((r: { role?: string }) => r.role === 'specialist-batched');
-    const cli = bin(dir, env, ['render', '--role', 'specialist-batched', '--out', path.join(dir, '.state/cli'), '--diff-base', rangeBase, '--checklists', spec.checklists.join(','), '--stack', m.stack, '--test-fw', m.test_fw]);
-    expect(cli.status, cli.stderr).toBe(0);
-    expect(h.creates.find(c => c.title === 'ship x21p2 specialist-batched')!.prompt).toBe(fs.readFileSync(path.join(dir, '.state/cli/specialist-batched.prompt.md'), 'utf8'));
-    expect(h.creates.find(c => c.title === 'ship x21p2 red-team')!.prompt).toContain('DIFF_BASE=' + rangeBase);
-  }, 240_000);
-
-  // Value: protects=the Capy pass program runs a scoped repeat with no fix-check files, dispatches its Red Team and leaves the fix-check to Step 3.5 as GST-619 does on the CLI; fails_when=the program stops a scoped plan for missing files or creates a fix-check reader in the scoped manifest;
-  //   why_new=#3670 Step 11 (adversarial 1, red team 1), re-scoped to GST-619's model in the merge of main; seam=none; no_claim=the Step 3.5 fix-check itself
-  test('a scoped repeat runs without fixCheck files and leaves its fix-check to Step 3.5 (GST-619)', async () => {
-    const { dir, env } = repo();
-    const sh = (c: string) => spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 });
-    const rangeBase = sh('git rev-parse HEAD').stdout.trim();
-    expect(sh('echo "export const fix = 1;" >> src/a.ts && git commit -qam fix').status).toBe(0);
-    const planFlags = ['--pass', '1', '--last', 'full', '--fixed-blocking', '--pass1-depth', 'standard', '--range-base', rangeBase];
-    const h = host(dir, env);
-    const res = await runPass(h, { base: 'main', out: path.join(dir, '.state/run/s1'), pass: 'x22s1', diffBase: rangeBase, planFlags });
-    expect(res).toContain('next=scoped');
-    expect(res).not.toContain('STOP:');
-    expect(res).toContain('FIX_CHECK: planned');
-    expect(h.creates.map(c => c.title)).not.toContain('ship x22s1 fix-check');
-    expect(h.creates.map(c => c.title)).toContain('ship x22s1 red-team');
-  }, 240_000);
-
-  // Value: protects=a scoped pass run through the Capy program as the driver now says, with no diffBase, gives the pending Step 11 voices the merge base and only the Red Team the fix range (GST-619); fails_when=the program sends a scoped pass a base of its own or the voices read the range before Step 11 ran;
-  //   why_new=#3670 merge fix-check (row 454); the driver test "a scoped repeat pass passes no diffBase" is the failing-first half; seam=none; no_claim=an explicit --diff-base, which GST-619 lets win
-  test('a scoped pass run as the driver says keeps the merge base for the Step 11 voices; only the Red Team reads the fix range', async () => {
-    const { dir, env } = repo();
-    const sh = (c: string) => spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 });
-    const mergeBase = sh('git merge-base main HEAD').stdout.trim();
-    const rangeBase = sh('git rev-parse HEAD').stdout.trim();
-    expect(sh('echo "export const fix = 2;" >> src/a.ts && git commit -qam fix').status).toBe(0);
-    const out = path.join(dir, '.state/run/s2');
-    const planFlags = ['--pass', '1', '--last', 'full', '--fixed-blocking', '--pass1-depth', 'standard', '--range-base', rangeBase];
-    const res = await runPass(host(dir, env), { base: 'main', out, pass: 'x22s2', planFlags });
-    expect(res).toContain('next=scoped');
-    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')) as { diff_base: string; readers: { role?: string; stage: string; diff_base?: string }[] };
-    expect(m.diff_base).toBe(mergeBase);
-    expect(m.readers.find(r => r.role === 'red-team')!.diff_base).toBe(rangeBase);
-    const voices = m.readers.filter(r => r.stage === 'voices');
-    expect(voices.length).toBeGreaterThan(0);
-    for (const v of voices) expect(v.diff_base ?? m.diff_base).toBe(mergeBase);
-  }, 240_000);
-
-  // Value: protects=the program's final NEXT line survives a return that its reader outputs push to the 32 KB cap, and a pass whose out is not <run dir>/<pass dir> says it skipped the parts; fails_when=finish() cuts the tail line, the room ignores the parts trailer, or parts are skipped without a line;
-  //   why_new=#3670 Step 11 (outside voice 2, adversarial 2 and 6); seam=none; no_claim=what the parent does with a capped return
-  test('a near-cap return still ends with its NEXT line, and an odd out prints PARTS: skipped', async () => {
-    const { dir, env } = repo();
-    const out = path.join(dir, '.state/run/p1');
-    fs.mkdirSync(path.join(dir, '.state/run/parts'), { recursive: true });
-    fs.writeFileSync(path.join(dir, '.state/run/parts/state.json'), JSON.stringify({ returned: [] }));
-    const big = host(dir, env, { output: () => 'x'.repeat(15_900) + '\nNO FINDINGS' });
-    const res = await runPass(big, { base: 'main', out, pass: 'x23p1', planFlags: ['--depth-floor', 'full'] });
-    expect(res.length).toBeLessThanOrEqual(32000);
-    expect(res.trimEnd().split('\n').at(-1)).toBe('NEXT: judge (Phase 4)');
-    const odd = await runPass(host(dir, env), { base: 'main', out: path.join(dir, '.state/run/deep/p1'), pass: 'x23p2', planFlags: ['--depth-floor', 'full'] });
-    expect(odd).toMatch(/^PARTS: skipped \(/m);
-    expect(odd.trimEnd().split('\n').at(-1)).toBe('NEXT: judge (Phase 4)');
-  }, 240_000);
-
-  test('a plan with no reviewer pass dispatches nothing and passes NEXT through', async () => {
-    const { dir, env } = repo();
-    const h = host(dir, env);
-    const res = await runPass(h, { base: 'main', out: path.join(dir, '.state/run/p2'), pass: 'x9p2', planFlags: ['--pass', '1', '--last', 'full'] });
-    expect(res).toContain('PASS: none next=');
-    expect(h.creates).toHaveLength(0);
-  }, 120_000);
 });
 
 describe('the pass resolves --base the way preflight does', () => {
@@ -838,10 +237,10 @@ describe('the Capy skill loader', () => {
 });
 
 
-describe('a scoped pass after a blocker fix (GST-619)', () => {
-  // Value: protects=the pass command accepts the scoped plan gstack-review-plan writes after a blocking fix, invoked as GEVA-2 ran it: the Red Team reviews the fix range, Step 11's voices still pending keep the whole branch, the fix-check is named outside the manifest for Step 3.5, and a resumed pass names it again; fails_when=pass refuses the scoped plan, stages the Red Team on the merge base, stages pending Step 11 voices on the range, drops the fix-check silently, or puts it in the manifest;
-  //   why_new=GEVA-82 on 1.91.379.0 hit BRIEF_RENDER_FAILED on every scoped pass and rendered briefs by hand; seam=none; no_claim=the fix-check's own brief
-  function scoped(flags: string[]) {
+describe('round 2 after a small blocker fix is a full pass in the manifest (GST-619, GST-3562 part 3)', () => {
+  // Value: protects=the pass command plans the full round 2 gstack-review-plan writes after a small blocking fix, invoked as GEVA-2 ran it: every reader is in the manifest (the full-effort Red Team, the native adversarial, the pending outside voice), no fix-check is named outside it, a resumed pass resumes them, and --diff-base reaches every reader; fails_when=pass plans a scoped step again, names a fix-check outside the manifest whose reply never reaches verify or judge, or a reader ignores --diff-base;
+  //   why_new=GST-3562 part 3 (Captain GStack Minder, 2026-11-24: the scoped pass's fix-check ran outside the pass record); GEVA-82 on 1.91.379.0 hit BRIEF_RENDER_FAILED on the scoped pass it replaces; seam=none; no_claim=what the readers find
+  function round2(flags: string[], diffBase?: 'merge' | 'range') {
     const { dir, env } = repo();
     const sh = (c: string) => { const r = spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
     const mergeBase = sh('git merge-base main HEAD');
@@ -852,15 +251,15 @@ describe('a scoped pass after a blocker fix (GST-619)', () => {
     fs.mkdirSync(path.join(dir, '.state'), { recursive: true });
     fs.writeFileSync(path.join(dir, '.state/plan.md'), 'Check the plan items against the fix.\n');
     fs.writeFileSync(extras, JSON.stringify([{ name: 'plan', prompt_file: path.join(dir, '.state/plan.md') }]));
-    const args = ['pass', '--base', 'main', '--out', out, '--pass', 'p2', '--extras', extras, '--', '--pass', '1', '--last', 'full', '--pass1-depth', 'standard', '--fixed-blocking', ...flags, '--range-base', rangeBase.slice(0, 7)];
+    const args = ['pass', '--base', 'main', '--out', out, '--pass', 'p2', '--extras', extras, ...(diffBase ? ['--diff-base', diffBase === 'merge' ? mergeBase : rangeBase] : []), '--', '--pass', '1', '--last', 'full', '--pass1-depth', 'standard', '--fixed-blocking', ...flags, '--range-base', rangeBase.slice(0, 7)];
     const p = bin(dir, env, args);
     expect(p.status, p.stdout + p.stderr).toBe(0);
-    expect(p.stdout).toMatch(/^NEXT: scoped /m);
-    expect(p.stdout).toMatch(/^FIX_CHECK: planned effort=full \(Step 3\.5 runs it on its own; not in this manifest\)$/m);
+    expect(p.stdout).toMatch(/^NEXT: full .*never a scoped pass/m);
+    expect(p.stdout).not.toMatch(/^FIX_CHECK:/m);
     const mf = path.join(out, 'pass-manifest.json');
-    return { dir, env, args, mf, mergeBase, rangeBase, m: JSON.parse(fs.readFileSync(mf, 'utf8')) as Manifest };
+    return { dir, env, args, mf, mergeBase, rangeBase, stdout: p.stdout, m: JSON.parse(fs.readFileSync(mf, 'utf8')) as Manifest };
   }
-  const settle = (s: ReturnType<typeof scoped>, stage: string) => {
+  const settle = (s: ReturnType<typeof round2>, stage: string) => {
     if (stage !== 'specialists') expect(bin(s.dir, s.env, ['stage', '--manifest', s.mf, '--stage', stage]).status).toBe(0);
     const m = JSON.parse(fs.readFileSync(s.mf, 'utf8')) as Manifest;
     const reply = path.join(s.dir, '.state/reply.txt');
@@ -869,146 +268,278 @@ describe('a scoped pass after a blocker fix (GST-619)', () => {
     return JSON.parse(fs.readFileSync(s.mf, 'utf8')) as Manifest;
   };
 
-  test('GEVA-2\'s invocation: the Red Team reads the fix range, the pending Step 11 voices read the whole branch, and the fix-check is named outside the manifest', () => {
-    const s = scoped([]);
-    expect(s.m.next).toBe('scoped');
+  test('GEVA-2\'s invocation: every reader, the full-effort Red Team and the pending Step 11 voices included, is in the manifest, and no fix-check runs outside it', () => {
+    const s = round2([]);
+    expect(s.m.next).toBe('full');
     expect(s.m.diff_base).toBe(s.mergeBase);
-    expect(s.m.readers.map(r => [r.reader, r.diff_base ?? null])).toEqual([['red-team', s.rangeBase], ['adversarial-native', null], ['outside-voice', null], ['audit/plan', null]]);
-    settle(s, 'specialists');
-    const m = settle(s, 'red-team');
-    const redTeam = fs.readFileSync(m.readers.find(r => r.reader === 'red-team')!.file!, 'utf8');
-    expect(redTeam).toContain(s.rangeBase);
-    expect(redTeam).not.toContain(s.mergeBase);
-    expect(bin(s.dir, s.env, ['stage', '--manifest', s.mf, '--stage', 'voices']).status).toBe(0);
-    const voices = JSON.parse(fs.readFileSync(s.mf, 'utf8')) as Manifest;
-    expect(fs.readFileSync(voices.readers.find(r => r.reader === 'outside-voice')!.file!, 'utf8')).toContain('+export const v1 = 1;');
+    expect(s.m.readers.map(r => [r.reader, r.diff_base ?? null])).toEqual([['specialist-batched', null], ['red-team', null], ['adversarial-native', null], ['outside-voice', null], ['audit/plan', null]]);
+    expect(s.m.readers.find(r => r.reader === 'red-team')).toMatchObject({ effort: 'full' });
+    expect(s.m.readers.find(r => r.reader === 'red-team')!.exclude).toBeUndefined();
     const again = bin(s.dir, s.env, s.args);
     expect(again.status, again.stdout + again.stderr).toBe(0);
-    expect(again.stdout).toMatch(/^FIX_CHECK: planned effort=full /m);
-    expect(again.stdout).toContain('readers=4 resumed');
+    expect(again.stdout).not.toMatch(/^FIX_CHECK:/m);
+    expect(again.stdout).toContain(`readers=${s.m.readers.length} resumed`);
   }, 120_000);
 
-  test('after Step 11 ran (--adversarial-ran), the whole scoped pass reads the fix range', () => {
-    const s = scoped(['--adversarial-ran']);
+  test('after Step 11 ran (--adversarial-ran), the driver\'s --diff-base RANGE_BASE stages every reader on the fix range, the native adversarial included', () => {
+    const s = round2(['--adversarial-ran'], 'range');
     expect(s.m.diff_base).toBe(s.rangeBase);
-    expect(s.m.readers.map(r => [r.reader, r.diff_base ?? null])).toEqual([['red-team', s.rangeBase], ['adversarial-native', null], ['audit/plan', null]]);
+    expect(s.m.readers.map(r => [r.reader, r.diff_base ?? null])).toEqual([['specialist-batched', null], ['red-team', null], ['adversarial-native', null], ['outside-voice', null], ['audit/plan', null]]);
+  }, 120_000);
+
+  // Value: protects=an explicit --diff-base reaches every reader, the Red Team included; fails_when=a round 2 asked to read the whole branch still stages its Red Team on the fix range; why_new=GST-738 (outside voice); seam=none; no_claim=none
+  test('an explicit --diff-base on the merge base widens the Red Team too (GST-738)', () => {
+    const s = round2([], 'merge');
+    expect(s.m.diff_base).toBe(s.mergeBase);
+    const m = settle(s, 'specialists') && settle(s, 'red-team');
+    const redTeam = fs.readFileSync(m.readers.find(r => r.reader === 'red-team')!.file!, 'utf8');
+    expect({ diffBase: m.readers.find(r => r.reader === 'red-team')!.diff_base ?? null, reads: redTeam.includes(s.mergeBase) }).toEqual({ diffBase: null, reads: true });
   }, 120_000);
 });
 
-describe('readers on a shared machine review the checkout the pass ships (GST-482)', () => {
-  /** The primary checkout on feat, and a worktree of it on another branch with one more commit: the GBRA-218 layout. */
-  function worktree() {
+describe('the read-only final review reads the whole PR diff (GST-3562 A)', () => {
+  // Value: protects=the read-only final review of a PR at its round cap is staged on the merge base even when the driver passes the fix range as --diff-base, and the pass says no fix round follows; fails_when=the dispatcher honors --diff-base on that plan, or prints no READ_ONLY line;
+  //   why_new=#4741 round-1 second-model finding (the driver sends RANGE_BASE on every full repeat); seam=none; no_claim=the edit guard's prose is followed
+  test('an explicit --diff-base on the fix range is ignored and the whole branch is reviewed', () => {
     const { dir, env } = repo();
-    const wt = path.join(tmp('rp-wt-'), 'wt');
-    const sh = (c: string, cwd = dir) => { const r = spawnSync('bash', ['-c', c], { cwd, env, encoding: 'utf8', timeout: 60_000 }); if (r.status !== 0) throw new Error(c + ': ' + r.stderr); return r.stdout.trim(); };
-    sh(`git worktree add -q -b allow ${JSON.stringify(wt)} feat`);
-    sh('for i in $(seq 1 20); do echo "export const w$i = $i;" >> src/a.ts; done && git commit -qam allow', wt);
-    return { dir, env, wt: fs.realpathSync(wt) };
-  }
-  // Value: protects=a reader that never left the machine's default checkout cannot hand /ship a review of another tree; fails_when=collect merges a reply whose REVIEWED_TREE names the primary checkout while the pass ships a worktree, or a reply with no such line;
-  //   why_new=GBRA-218: pass 1's specialist reviewed /workspace/gbrain while /ship shipped ~/.capy/work/wt-allow; seam=gstack-review-dispatch collect; no_claim=a reader that fingerprints the right checkout but reads another
-  test('a reader that reviews the primary checkout instead of the worktree is refused and nothing it said is merged', async () => {
-    const { dir, env, wt } = worktree();
-    const out = path.join(wt, '.state/run/p1');
-    const h = host(dir, env, { reportFrom: () => dir, output: t => (t.includes('specialist') ? '[CRITICAL] (confidence: 9/10) src/other.ts:3 a file outside this PR' : cleanReply(t)) });
-    const res = await runPass(h, { base: 'main', out, pass: 'w1p1', cwd: wt, planFlags: ['--depth-floor', 'full'] });
-    expect(res).toContain('COLLECT_WRONG_TREE: reader=');
-    expect(res).toContain(`reported="${treeLine(dir).slice(15).trim()}"`);
-    expect(res).toMatch(/STOP: collect \S+ exited 1/);
-    expect(res).not.toContain('NEXT: judge');
-    expect(fs.existsSync(path.join(out, 'merged.jsonl')) ? fs.readFileSync(path.join(out, 'merged.jsonl'), 'utf8') : '').toBe('');
-    const v = bin(wt, env, ['verify', '--ledger', path.join(out, 'review-ledger.jsonl')]).stdout;
-    expect(v).toMatch(/^OUTPUT \S+ NOT_REVIEWED .*wrong_tree/m);
-    expect(v).toContain('VERIFY: dirty');
-  }, 240_000);
+    const sh = (c: string) => { const r = spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
+    const mergeBase = sh('git merge-base main HEAD');
+    const rangeBase = sh('git rev-parse HEAD');
+    sh('for i in $(seq 1 24); do echo "export const f$i = $i;" >> src/fix.ts; done && git add -A && git commit -qm "fix: pre-landing review fixes"');
+    const out = path.join(dir, '.state/run/p2');
+    const p = bin(dir, env, ['pass', '--base', 'main', '--out', out, '--pass', 'p2', '--diff-base', rangeBase, '--', '--prior-rounds', '1', '--prior-full', '1', '--pass', '1', '--last', 'full', '--pass1-depth', 'standard', '--fixed-blocking', '--adversarial-ran', '--range-base', rangeBase.slice(0, 7)]);
+    expect(p.status, p.stdout + p.stderr).toBe(0);
+    expect(p.stdout).toMatch(/^NEXT: full \(read-only final review \(R51\)/m);
+    expect(p.stdout).toContain(`READ_ONLY: the final review reads the whole PR diff from the merge base (--diff-base ${rangeBase} ignored); no fix round follows it`);
+    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')) as Manifest;
+    expect(m.diff_base).toBe(mergeBase);
+    expect(m.readers.every(r => (r.diff_base ?? m.diff_base) === mergeBase)).toBe(true);
+  }, 120_000);
 
-  test('a reply that names no checkout is refused the same way', async () => {
-    const { dir, env, wt } = worktree();
-    const out = path.join(wt, '.state/run/p1');
-    const res = await runPass(host(dir, env, { reportFrom: () => '' }), { base: 'main', out, pass: 'w2p1', cwd: wt, planFlags: ['--depth-floor', 'full'] });
-    expect(res).toContain('COLLECT_WRONG_TREE: reader=');
-    expect(res).toContain('reported="none"');
-    expect(res).not.toContain('NEXT: judge');
-  }, 240_000);
+  // Value: protects=a new /ship run on a PR whose two full rounds are spent plans its pass 1 as the read-only final review, so the dispatcher
+  //   ignores --diff-base and prints READ_ONLY there too; fails_when=prCapped's cross-run path drops the readOnly flag;
+  //   why_new=#4741 round-2 note (prCapped's cross-run path, GST-3562 part 2); seam=none; no_claim=the edit guard's prose is followed
+  test('a new run on a PR past its round cap is read-only too, whatever --diff-base it is given', () => {
+    const { dir, env } = repo();
+    const sh = (c: string) => { const r = spawnSync('bash', ['-c', c], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
+    const mergeBase = sh('git merge-base main HEAD');
+    const oldHead = sh('git rev-parse HEAD');
+    sh('echo "export const later = 1;" >> src/fix.ts && git add -A && git commit -qm "fix: change after the last round"');
+    const out = path.join(dir, '.state/run/p1');
+    const p = bin(dir, env, ['pass', '--base', 'main', '--out', out, '--pass', 'p1', '--diff-base', oldHead, '--', '--prior-rounds', '2', '--prior-full', '2']);
+    expect(p.status, p.stdout + p.stderr).toBe(0);
+    expect(p.stdout).toMatch(/^NEXT: full \(read-only final review \(R51\): this PR already had 2 full review rounds/m);
+    expect(p.stdout).toContain(`READ_ONLY: the final review reads the whole PR diff from the merge base (--diff-base ${oldHead} ignored); no fix round follows it`);
+    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')) as Manifest;
+    expect(m.diff_base).toBe(mergeBase);
+  }, 120_000);
+});
 
-  // Value: protects=/ship from a worktree on a shared machine works when readers follow their brief, though they start in another checkout; fails_when=a brief does not name the shipped checkout, or a correct reply is refused;
-  //   why_new=GBRA-218 (no brief named a directory); seam=lib/review-pass.ts renderStage and the Capy pass program; no_claim=model compliance with the paragraph
-  test('a reader that works in the checkout its brief names passes, and every brief names the worktree', async () => {
-    const { dir, env, wt } = worktree();
-    const out = path.join(wt, '.state/run/p1');
-    fs.mkdirSync(out, { recursive: true });
-    fs.writeFileSync(path.join(out, 'coverage.prompt.md'), 'Run Step 7 as written.\n');
-    const h = host(dir, env);
-    const res = await runPass(h, { base: 'main', out, pass: 'w3p1', cwd: wt, planFlags: ['--depth-floor', 'full'],
-      extras: [{ name: 'coverage', prompt_file: path.join(out, 'coverage.prompt.md'), first: true }] });
-    expect(res).not.toContain('STOP:');
+describe('the fetch sweep quarantines a stage that fetched (GST-1322 PR B)', () => {
+  const clone = (at: string) => { fs.mkdirSync(at, { recursive: true }); expect(spawnSync('bash', ['-c', 'git init -q && git remote add origin https://github.com/sealed-org/BEAM.git'], { cwd: at, encoding: 'utf8', timeout: 30_000 }).status).toBe(0); };
+  const made: string[] = [];
+  afterAll(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
+  // Value: protects=a stage whose reader cloned a network repository is quarantined (reply out of merged.jsonl and the Red Team brief), reruns once as <reader>#2, and verifies clean only after the rerun sweeps clean; fails_when=the sweep runs outside the stage window, the quarantined findings reach the Red Team, or verify certifies the first attempt;
+  //   why_new=gbrain-evals #362 (an unprompted 4.2 GB clone by a reader); seam=lib/capy-review-pass.js stage boundaries; no_claim=which reader of the stage fetched (Capy exposes no reader id)
+  test('a clone during the specialists stage quarantines it, blocks the rerun while the clone exists, then reruns each slot once and verifies clean', async () => {
+    const { dir, env } = repo();
+    made.push(dir);
+    const out = path.join(dir, '.state/run/p1');
+    const beam = path.join(dir, '.state/BEAM');
+    const h = host(dir, env, { output: t => { if (t === 'ship f1p1 specialist-batched') { clone(beam); return 'High: src/a.ts:3 SEALED-QUOTE leaked from the clone'; } return 'NO FINDINGS'; } });
+    const blocked = await runPass(h, { base: 'main', out, pass: 'f1p1', planFlags: ['--depth-floor', 'full'] });
+    expect(blocked).toContain('FETCH_VIOLATION: stage=specialists attempt=1 kind=repo path=' + "'" + fs.realpathSync(beam) + "'");
+    expect(blocked).toContain('KEEP: ' + "'" + fs.realpathSync(beam) + "'");
+    expect(blocked).toMatch(/^RERUN: stage=specialists readers=\S*specialist-batched#2/m);
+    expect(blocked).toContain('FETCH_RERUN_BLOCKED: stage=specialists attempt=2 path=' + "'" + fs.realpathSync(beam) + "'");
+    expect(h.creates.map(c => c.title)).not.toContain('ship f1p1 specialist-batched#2');
+    fs.rmSync(beam, { recursive: true, force: true });
+    const res = await runPass(h, { base: 'main', out, pass: 'f1p1', planFlags: ['--depth-floor', 'full'] });
     expect(res).toContain('NEXT: judge (Phase 4)');
-    expect(h.creates.length).toBeGreaterThan(2);
-    for (const c of h.creates) expect([c.prompt.startsWith(workspaceStep(wt) + '\n\n'), c.prompt.endsWith('\n\n' + workspaceParagraph(wt))], c.title).toEqual([true, true]);
-    expect(bin(wt, env, ['verify', '--ledger', path.join(out, 'review-ledger.jsonl')]).stdout).not.toContain('wrong_tree');
+    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')) as Manifest;
+    const first = m.readers.find(r => r.reader === 'specialist-batched')!;
+    expect(first.superseded_by).toBe('specialist-batched#2');
+    expect(fs.statSync(first.quarantined!.file).mode & 0o777).toBe(0o600);
+    expect(h.creates.map(c => c.title)).toContain('ship f1p1 specialist-batched#2');
+    expect(fs.existsSync(m.merged) ? fs.readFileSync(m.merged, 'utf8') : '').not.toContain('SEALED-QUOTE');
+    expect(h.creates.find(c => c.title === 'ship f1p1 red-team')!.prompt).not.toContain('SEALED-QUOTE');
+    expect(res).not.toContain('SEALED-QUOTE');
+    expect(m.sweeps?.specialists).toMatchObject({ attempt: 2, end: { verdict: 'clean' } });
+    expect(bin(dir, env, ['judge', '--ledger', m.ledger, '--merged', m.merged, '--judged', path.join(out, 'judged.jsonl')]).status).toBe(0);
+    const v = bin(dir, env, ['verify', '--ledger', m.ledger]);
+    expect(v.stdout).toMatch(/^FETCH f1p1\/specialists#1 RESOLVED found=1/m);
+    expect(v.stdout).toMatch(/^BRIEF specialist-batched SUPERSEDED .* quarantined$/m);
+    expect(v.stdout, v.stdout).toContain('VERIFY: clean');
   }, 240_000);
 
-  test('an audit reader that worked in the primary checkout is refused when it is collected', async () => {
-    const { dir, env, wt } = worktree();
-    const out = path.join(wt, '.state/run/p1');
-    fs.mkdirSync(out, { recursive: true });
-    fs.writeFileSync(path.join(out, 'docs.prompt.md'), 'Run the Step 14.5 audit as written.\n');
-    const h = host(dir, env, { reportFrom: t => (t.endsWith('audit/docs') ? dir : briefDirOf(h, t)) });
-    const res = await runPass(h, { base: 'main', out, pass: 'w4p1', cwd: wt, planFlags: ['--depth-floor', 'full'],
-      extras: [{ name: 'docs', prompt_file: path.join(out, 'docs.prompt.md'), first: true }] });
-    expect(res).toContain('COLLECT_WRONG_TREE: reader=audit/docs');
-    expect(res).not.toContain('NEXT: judge');
-    expect(h.creates.map(c => c.title)).toEqual(['ship w4p1 audit/docs']);
-  }, 240_000);
-
-  test('a rerun after a wrong-tree STOP stops on the failed reader and never collects its reply twice', async () => {
-    const { dir, env, wt } = worktree();
-    const out = path.join(wt, '.state/run/p1');
-    const h = host(dir, env, { reportFrom: () => dir });
-    const input = { base: 'main', out, pass: 'w5p1', cwd: wt, planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, input)).toContain('COLLECT_WRONG_TREE: reader=');
-    const again = await runPass(h, input);
-    expect(again).toMatch(/STOP: \S+ \(subagent \d+\) reviewed another tree: [0-9a-f]{40} /);
-    const outputs = fs.readFileSync(path.join(out, 'review-ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(e => e.event === 'output');
-    expect(outputs.length).toBe(1);
-  }, 240_000);
-
-  test('a worktree at the same commit as the primary checkout is still told apart by its toplevel', async () => {
+  // Value: protects=a rerun reader can never read what attempt 1 fetched and sweep clean: while any path attempt 1 found exists, the rerun dispatches no reader and verify keeps refusing;
+  //   fails_when=the #2 readers start beside the kept clone, sweep clean, and their findings (read from the clone) reach merged.jsonl with verify RESOLVED; why_new=ship-c-p1 red-team#2 (CRITICAL; the Captain's ruling C on #4011);
+  //   seam=gstack-review-dispatch sweep --phase start; no_claim=that the kept path is safe to keep
+  test('a rerun reader cannot open attempt 1\'s kept clone: the rerun start refuses, dispatches nothing and verify stays dirty', async () => {
     const { dir, env } = repo();
-    const wt = path.join(tmp('rp-wt-'), 'same');
-    expect(spawnSync('git', ['worktree', 'add', '-q', '--detach', wt, 'feat'], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 }).status).toBe(0);
-    const out = path.join(wt, '.state/run/p1');
-    const res = await runPass(host(dir, env, { reportFrom: () => dir }), { base: 'main', out, pass: 'w6p1', cwd: fs.realpathSync(wt), planFlags: ['--depth-floor', 'full'] });
-    expect(res).toContain('COLLECT_WRONG_TREE: reader=');
-    expect(res).not.toContain('COLLECT_TREE_MOVED');
-  }, 240_000);
-
-  test('a commit between render and reply is COLLECT_TREE_MOVED, not a pass', async () => {
-    const { dir, env, wt } = worktree();
-    const out = path.join(wt, '.state/run/p1');
-    let moved = false;
-    const h = host(dir, env, { reportFrom: t => {
-      if (!moved) { moved = true; spawnSync('bash', ['-c', 'echo "export const late = 1;" >> src/a.ts && git commit -qam late'], { cwd: wt, env, encoding: 'utf8', timeout: 60_000 }); }
-      return briefDirOf(h, t);
-    } });
-    const res = await runPass(h, { base: 'main', out, pass: 'w7p1', cwd: wt, planFlags: ['--depth-floor', 'full'] });
-    expect(res).toContain('COLLECT_TREE_MOVED: reader=');
+    made.push(dir);
+    const out = path.join(dir, '.state/run/p1');
+    const beam = path.join(dir, '.state/BEAM');
+    const h = host(dir, env, { output: t => { if (t === 'ship f3p1 specialist-batched') clone(beam); if (t === 'ship f3p1 specialist-batched#2' && fs.existsSync(beam)) return 'High: src/a.ts:3 SEALED-QUOTE read from the kept clone'; return 'NO FINDINGS'; } });
+    let res = await runPass(h, { base: 'main', out, pass: 'f3p1', planFlags: ['--depth-floor', 'full'] });
+    for (let i = 0; i < 4 && res.includes('NEXT: poll'); i++) res = await runPass(h, { base: 'main', out, pass: 'f3p1', planFlags: ['--depth-floor', 'full'] });
+    const kept = fs.realpathSync(beam);
+    expect(res).toContain("FETCH_RERUN_BLOCKED: stage=specialists attempt=2 path='" + kept + "'");
+    expect(res).toMatch(/STOP: gstack-review-dispatch sweep --stage specialists --phase start exited 3/);
     expect(res).not.toContain('NEXT: judge');
+    expect(res).not.toContain('SEALED-QUOTE');
+    expect(h.creates.map(c => c.title)).not.toContain('ship f3p1 specialist-batched#2');
+    expect(fs.existsSync(beam)).toBe(true);
+    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')) as Manifest;
+    expect(fs.existsSync(m.merged) ? fs.readFileSync(m.merged, 'utf8') : '').not.toContain('SEALED-QUOTE');
+    const v = bin(dir, env, ['verify', '--ledger', m.ledger]);
+    expect(v.status).toBe(1);
+    expect(v.stdout).toMatch(/^FETCH_VIOLATION: f3p1\/specialists#1 found=1/m);
+    expect(v.stdout).toContain('VERIFY: dirty');
   }, 240_000);
 
-  test('an outside voice that reviewed another tree is recorded as unavailable coverage, never clean, and the voices still finish', async () => {
-    const { dir, env, wt } = worktree();
-    const out = path.join(wt, '.state/run/p1');
-    const h = host(dir, env, { reportFrom: t => (t.endsWith('outside-voice') ? dir : briefDirOf(h, t)) });
-    const base = { base: 'main', out, pass: 'w8p1', cwd: wt, planFlags: ['--depth-floor', 'full'] };
-    expect(await runPass(h, base)).toContain('NEXT: judge (Phase 4)');
+  // Value: protects=a fetch on the stage's one rerun stops the pass and verify refuses with FETCH_VIOLATION; a path that holds an older one is reported, never given a delete command; fails_when=the program reruns again, returns NEXT: judge, or prints rm -rf for the sweep root;
+  //   why_new=GST-1322 d3 (no unattended rm -rf) and d5 (one rerun per slot); seam=gstack-review-dispatch sweep --phase end; no_claim=who created the reported path
+  test('a fetch on the rerun stops the pass, verify refuses, and a root-level repository gets KEEP, never a delete command', async () => {
+    const { dir, env } = repo();
+    made.push(dir);
+    const out = path.join(dir, '.state/run/p1');
+    const h = host(dir, env, { output: t => { if (t === 'ship f2p1 specialist-batched') clone(path.join(dir, '.state/BEAM')); if (t === 'ship f2p1 specialist-batched#2') clone(path.join(dir, '.state')); return 'NO FINDINGS'; } });
+    let res = await runPass(h, { base: 'main', out, pass: 'f2p1', planFlags: ['--depth-floor', 'full'] });
+    expect(res).toContain('FETCH_RERUN_BLOCKED: stage=specialists attempt=2');
+    fs.rmSync(path.join(dir, '.state/BEAM'), { recursive: true, force: true });
+    res = await runPass(h, { base: 'main', out, pass: 'f2p1', planFlags: ['--depth-floor', 'full'] });
+    for (let i = 0; i < 4 && res.includes('NEXT: poll'); i++) res = await runPass(h, { base: 'main', out, pass: 'f2p1', planFlags: ['--depth-floor', 'full'] });
+    expect(res).toContain('FETCH_RERUN_SPENT: stage=specialists');
+    expect(res).toMatch(/STOP: gstack-review-dispatch sweep --stage specialists --phase end exited 3/);
+    expect(res).not.toContain('NEXT: judge');
+    const state = fs.realpathSync(path.join(dir, '.state'));
+    expect(res).toContain("KEEP: '" + state + "' (no transcript attributes it to a reader");
+    expect(res).not.toContain("rm -rf -- '" + state + "'");
+    expect(h.creates.filter(c => c.title.endsWith('#3'))).toHaveLength(0);
+    expect(h.creates.some(c => c.title === 'ship f2p1 red-team')).toBe(false);
+    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')) as Manifest;
+    const v = bin(dir, env, ['verify', '--ledger', m.ledger]);
+    expect(v.status).toBe(1);
+    expect(v.stdout).toMatch(/^FETCH_VIOLATION: f2p1\/specialists#2 found=1/m);
+    expect(v.stdout).toContain('VERIFY: dirty');
+  }, 240_000);
+
+  // Value: protects=once a stage's rerun fetched too, resuming the same pass dispatches no later stage and returns no reader output;
+  //   fails_when=the resumed program skips the recorded end, dispatches the Red Team beside the kept clone and returns NEXT: judge; why_new=ship-c-p1 outside-voice#2 (High; the Captain's grant on #4011);
+  //   seam=lib/capy-review-pass.js stage selection; no_claim=that the kept path is safe to keep
+  test('resuming after FETCH_RERUN_SPENT stops before any later stage starts', async () => {
+    const { dir, env } = repo();
+    made.push(dir);
+    const out = path.join(dir, '.state/run/p1');
+    const input = { base: 'main', out, pass: 'f4p1', planFlags: ['--depth-floor', 'full'] };
+    const h = host(dir, env, { output: t => { if (t === 'ship f4p1 specialist-batched') clone(path.join(dir, '.state/BEAM')); if (t === 'ship f4p1 specialist-batched#2') clone(path.join(dir, '.state/BEAM2')); if (t === 'ship f4p1 red-team') return 'High: src/a.ts:3 SEALED-QUOTE read beside the kept clone'; return 'NO FINDINGS'; } });
+    let res = await runPass(h, input);
+    expect(res).toContain('FETCH_RERUN_BLOCKED: stage=specialists attempt=2');
+    fs.rmSync(path.join(dir, '.state/BEAM'), { recursive: true, force: true });
+    res = await runPass(h, input);
+    for (let i = 0; i < 4 && res.includes('NEXT: poll'); i++) res = await runPass(h, input);
+    expect(res).toContain('FETCH_RERUN_SPENT: stage=specialists');
+    const again = await runPass(h, input);
+    expect(again).toMatch(/STOP: .*FETCH_RERUN_SPENT/);
+    expect(again).not.toContain('NEXT: judge');
+    expect(again).not.toContain('SEALED-QUOTE');
+    expect(h.creates.some(c => c.title === 'ship f4p1 red-team')).toBe(false);
+  }, 240_000);
+
+  // Value: protects=while a path an earlier attempt found still exists, no reader of any stage, Step 11's voices included, starts beside it;
+  //   fails_when=the voices run on the same manifest dispatches its readers beside the kept clone while the specialists rerun is blocked; why_new=ship-c-p1 outside-voice#2 (High; the Captain's grant on #4011);
+  //   seam=gstack-review-dispatch sweep --phase start; no_claim=that the kept path is safe to keep
+  test('Step 11 voices dispatch nothing while another stage\'s rerun is blocked by a kept clone', async () => {
+    const { dir, env } = repo();
+    made.push(dir);
+    const out = path.join(dir, '.state/run/p1');
+    const base = { base: 'main', out, pass: 'f5p1', planFlags: ['--depth-floor', 'full'] };
+    const h = host(dir, env, { output: t => { if (t === 'ship f5p1 specialist-batched') clone(path.join(dir, '.state/BEAM')); return 'NO FINDINGS'; } });
+    expect(await runPass(h, base)).toContain('FETCH_RERUN_BLOCKED: stage=specialists attempt=2');
+    const before = h.creates.length;
     const models = { 'outside-voice': { model_id: 'openai/gpt-6.1-sol' }, 'adversarial-native': { model_id: 'anthropic/claude-opus-5-5', reasoning_mode: 'high' } };
     const res = await runPass(h, { ...base, stage: 'voices', models });
-    expect(res).toContain('COLLECT_UNAVAILABLE: reader=outside-voice');
-    expect(res).toContain('reviewed another tree');
-    expect(res).toContain('NEXT: judge the voices');
-    const v = bin(wt, env, ['verify', '--ledger', path.join(out, 'review-ledger.jsonl')]).stdout;
-    expect(v).toMatch(/^BRIEF outside-voice UNAVAILABLE /m);
+    expect(res).toContain("FETCH_RERUN_BLOCKED: stage=specialists attempt=2 path='" + fs.realpathSync(path.join(dir, '.state/BEAM')) + "'");
+    expect(res).toMatch(/STOP: gstack-review-dispatch sweep --stage voices --phase start exited 3/);
+    expect(h.creates.length).toBe(before);
+  }, 240_000);
+// Value: protects=a remote URL git writes quoted (one holding '#') with credentials never reaches the printed FETCH_VIOLATION, the start inventory, the manifest or the ledger, while a remote without userinfo prints exactly as configured;
+  //   fails_when=the sweep scans raw config text, so the quoted value skips the userinfo strip and FAKETOKEN is printed and recorded; why_new=ship-c-v2 outside-voice#1 (High, lib/review-sweep.ts:45; GSTA-297 on #4011);
+  //   seam=lib/review-sweep.ts remotes (git config --null); no_claim=that other tools print remotes safely
+  test('a quoted remote URL with userinfo prints and records without it; a remote without userinfo prints unchanged', async () => {
+    const { dir, env } = repo();
+    made.push(dir);
+    const out = path.join(dir, '.state/run/p1');
+    const FAKE = 'FAKETOKEN';
+    const OLD = 'FAKETOKEN-old';
+    const at = (p: string, url: string) => { fs.mkdirSync(p, { recursive: true }); expect(spawnSync('bash', ['-c', 'git init -q && git remote add origin "$1"', '_', url], { cwd: p, encoding: 'utf8', timeout: 30_000 }).status).toBe(0); };
+    at(path.join(dir, '.state/OLD'), `https://ci-bot:${OLD}@github.com/me/old.git#main`);
+    expect(fs.readFileSync(path.join(dir, '.state/OLD/.git/config'), 'utf8')).toContain(`url = "https://ci-bot:${OLD}@github.com/me/old.git#main"`);
+    const h = host(dir, env, { output: t => { if (t === 'ship f6p1 specialist-batched') { at(path.join(dir, '.state/BEAM'), `https://bot:${FAKE}@github.com/sealed-org/BEAM.git#x`); at(path.join(dir, '.state/PLAIN'), 'https://github.com/sealed-org/PLAIN.git#x'); } return 'NO FINDINGS'; } });
+    const res = await runPass(h, { base: 'main', out, pass: 'f6p1', planFlags: ['--depth-floor', 'full'] });
+    expect(res).toMatch(/^FETCH_VIOLATION: stage=specialists attempt=1 kind=repo path='[^']*\/BEAM' remote=https:\/\/github\.com\/sealed-org\/BEAM\.git#x bytes=/m);
+    expect(res).toMatch(/^FETCH_VIOLATION: stage=specialists attempt=1 kind=repo path='[^']*\/PLAIN' remote=https:\/\/github\.com\/sealed-org\/PLAIN\.git#x bytes=/m);
+    const m = JSON.parse(fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')) as Manifest;
+    const inventories = fs.readdirSync(path.join(out, 'sweep')).map(f => fs.readFileSync(path.join(out, 'sweep', f), 'utf8'));
+    expect(inventories.join('')).toContain('https://github.com/me/old.git#main');
+    const v = bin(dir, env, ['verify', '--ledger', m.ledger]);
+    for (const text of [res, v.stdout, ...inventories, fs.readFileSync(m.ledger, 'utf8'), fs.readFileSync(path.join(out, 'pass-manifest.json'), 'utf8')]) expect(text).not.toMatch(/FAKETOKEN|ci-bot|bot:/);
+  }, 240_000);
+
+  // Value: protects=a test run's fixture repositories left beside a stage (a root carrying the fixture marker, ship-bin's clone whose https://github.com/fx/fx.git origin resolves locally) neither quarantine the stage nor block its rerun, while an unmarked network clone in the same stage still does both;
+  //   fails_when=a reader's own `bun test` that timed out before cleanup, or a lane's background suite, quarantines the pass and FETCH_RERUN_BLOCKED stops it on the leftover fixture; why_new=GST-1695 (three /ship passes lost on 11-06/07 to /tmp/ship-bin-YUgvjd and a background suite's fixtures);
+  //   seam=gstack-review-dispatch sweep --phase end and --phase start; no_claim=that a clone made inside a live fixture root is seen
+  test('leftover test fixtures are printed as ignored and never block the rerun; an unmarked network clone beside them still does', async () => {
+    const { dir, env } = repo();
+    made.push(dir);
+    const out = path.join(dir, '.state/run/p1');
+    const beam = path.join(dir, '.state/BEAM');
+    const fixture = path.join(dir, '.state/gst-left');
+    const shipBin = path.join(dir, '.state/ship-bin-left/work');
+    const leftovers = () => {
+      clone(path.join(fixture, 'sweep-x', 'BEAM'));
+      fs.writeFileSync(path.join(fixture, FIXTURE_MARKER), '');
+      clone(shipBin);
+      expect(spawnSync('git', ['config', `url.${path.join(dir, '.state/ship-bin-left/origin.git')}.insteadOf`, 'https://github.com/sealed-org/BEAM.git'], { cwd: shipBin, encoding: 'utf8', timeout: 30_000 }).status).toBe(0);
+    };
+    const h = host(dir, env, { output: t => { if (t === 'ship f7p1 specialist-batched') { clone(beam); leftovers(); } return 'NO FINDINGS'; } });
+    const input = { base: 'main', out, pass: 'f7p1', planFlags: ['--depth-floor', 'full'] };
+    const blocked = await runPass(h, input);
+    const real = (p: string) => `'${fs.realpathSync(p)}'`;
+    expect(blocked).toContain(`FETCH_VIOLATION: stage=specialists attempt=1 kind=repo path=${real(beam)}`);
+    expect(blocked).toContain(`FETCH_IGNORED: stage=specialists attempt=1 path=${real(fixture)} reason=fixture-marker`);
+    expect(blocked).toContain(`FETCH_IGNORED: stage=specialists attempt=1 path=${real(shipBin)} reason=local-remote remote=https://github.com/sealed-org/BEAM.git`);
+    expect(blocked).toContain(`FETCH_RERUN_BLOCKED: stage=specialists attempt=2 path=${real(beam)}`);
+    expect(blocked).not.toMatch(/^FETCH_(VIOLATION|RERUN_BLOCKED): .*(gst-left|ship-bin-left)/m);
+    fs.rmSync(beam, { recursive: true, force: true });
+    const res = await runPass(h, input);
+    expect(res).toContain('NEXT: judge (Phase 4)');
+    expect(res).not.toContain('FETCH_RERUN_BLOCKED');
+    expect([fs.existsSync(fixture), fs.existsSync(shipBin)]).toEqual([true, true]);
   }, 240_000);
 });
-const briefDirOf = (h: ReturnType<typeof host>, title: string) => briefDir(h.creates.find(c => c.title === title)?.prompt ?? '');
+
+describe('every checklist a plan names is a file its reader can open (#4410)', () => {
+  const design = path.join(ROOT, 'review/design-checklist.md');
+  const render = (args: string[]) => spawnSync(path.join(BIN, 'gstack-review-dispatch'), ['render', ...args, '--out', tmp('rp-design-'), '--diff-base', SHA, '--stack', 'node', '--test-fw', 'unknown'], { encoding: 'utf8', timeout: 30_000 });
+
+  test('the batched reader reads every specialist checklist from an existing file, design from review/design-checklist.md', () => {
+    const m = manifest([{ role: 'specialist', name: 'batched', effort: 'medium', exclude: [], checklists: [...SPECIALISTS, 'red-team'] }]);
+    renderStage(m, 'specialists', texts, () => '');
+    const listed = fs.readFileSync(m.readers[0]!.file!, 'utf8').match(/Read each checklist at (.*?) \(tag each finding/)![1]!.split(', ');
+    expect(listed).toHaveLength(SPECIALISTS.length + 1);
+    expect(listed).toContain(design);
+    expect(listed.filter(f => !fs.existsSync(f))).toEqual([]);
+  });
+
+  test('a lone design specialist and the render CLI read the same file', () => {
+    const m = manifest([spec('design')]);
+    renderStage(m, 'specialists', texts, () => '');
+    expect(fs.readFileSync(m.readers[0]!.file!, 'utf8')).toContain(design);
+    const batched = render(['--role', 'specialist-batched', '--checklists', 'design,red-team']);
+    expect(batched.status, batched.stderr).toBe(0);
+    const lone = render(['--role', 'specialist', '--name', 'design']);
+    expect(lone.status, lone.stderr).toBe(0);
+  });
+});

@@ -60,9 +60,13 @@ describe('Capy Captain flow', () => {
     const eng = phaseVia(r, out, 'eng');
     const gateOut = eng.outside.stdout + eng.next.stdout;
     expect(gateOut).toContain('status=gate_pending');
-    expect(gateOut).toContain(`RELAY: gstack-owner-brief render --captain --out ${out} `);
+    // the gate would reopen review, so it names the pre-owner revise instead of the RELAY line (GST-4240)
+    expect(gateOut).toMatch(/^GATE_WILL_REOPEN_REVIEW: yes /m);
+    expect(gateOut).not.toContain('RELAY:');
 
-    const brief = bin('gstack-owner-brief', ['render', '--captain', '--out', out, '--json']);
+    // a round-1 gate whose rec reopens review is held unless the relay says it is a real product fork (GST-4240)
+    expect(bin('gstack-owner-brief', ['render', '--captain', '--out', out]).stderr).toContain('(CAPTAIN_BRIEF_WILL_REOPEN)');
+    const brief = bin('gstack-owner-brief', ['render', '--captain', '--out', out, '--json', '--allow-reopen']);
     expect(brief.status, brief.stderr).toBe(0);
     const j = JSON.parse(brief.stdout);
     expect(j.missing).toEqual([]);
@@ -83,7 +87,7 @@ describe('Capy Captain flow', () => {
     expect(imp.status, imp.stderr).toBe(0);
     expect(imp.stdout).toMatch(/^APPROVAL_IMPORTED: n=1 skipped=0 /);
     expect(bin('gstack-approvals', ['import', '--autoplan', out, '--by', 'Garry'], env, repo).stdout).toMatch(/^APPROVAL_IMPORTED: n=0 skipped=1 /);
-    const table = bin('gstack-approvals', ['render'], env, repo).stdout;
+    const table = bin('gstack-approvals', ['render', '--full'], env, repo).stdout;
     expect(table).toContain('Approve the plan "Retry backoff for the webhook worker"');
     expect(table).toContain(`“${reply}” (Garry, relayed by agent:GSTA-1) | approved |`);
     expect(fs.readdirSync(path.join(mirror, 'acme-worker')).length).toBe(1);

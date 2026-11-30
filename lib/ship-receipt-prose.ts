@@ -7,6 +7,11 @@
  */
 import { APPROVALS_FOOTER_END, APPROVALS_TABLE_HEADER } from './approval-record';
 import { RECEIPT_FENCE } from './ship-receipt';
+import { docsExceptionLine, parseReceiptDocs } from './ship-receipt-docs';
+import { bodyLineText, ruledNoteText, type RuledNote } from './ruled-notes';
+import { gateDispositionText, type GateDisposition } from './gate-dispositions';
+import { laneExceptionBodyLines } from './test-lane-exception';
+import { sectionStart, VISIBLE_CHARS, VISIBLE_LINES, visibleOpening } from './pr-body-shape';
 
 export interface ProseClaim { field: string; prose: number; receipt: number }
 export interface ProseCheck { checked: number; mismatches: ProseClaim[] }
@@ -28,6 +33,48 @@ export function receiptCounters(receipt: Record<string, unknown>): Map<string, n
 const BLOCK_RE = new RegExp('```' + RECEIPT_FENCE + '[ \\t]*\\r?\\n[\\s\\S]*?\\r?\\n```', 'g');
 const ESCAPE = /[.*+?^${}()|[\]\\]/g;
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
+const fenceClose = (fence: string) => new RegExp(`^ {0,3}${fence[0] === '`' ? '`' : '~'}{${fence.length},}\\s*$`);
+
+/**
+ * The body without its closed code fences (GST-984): pasted test output (`113 pass, 0 fail`) and quoted code
+ * (`the first 35 failing`) are evidence, not this PR's counters. The fence rules are withoutApprovalsBlocks' (a fence
+ * closes only on a run of its own character at least as long as the opener with nothing after it). A backtick run with
+ * another backtick later on its line (```npm test``` inline code) opens no fence, as in CommonMark. A fence that never
+ * closes stays prose, and so does the rest of the body, so an unclosed opener cannot hide the claims after it or let a
+ * shorter fence inside it hide them. A marker line takes each fence's place so the text on either side never joins
+ * into a claim.
+ */
+function withoutFences(body: string): string {
+  const lines = body.split(/(?<=\n)/);
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.replace(/\r?\n$/, '');
+    const open = FENCE_OPEN.exec(line);
+    if (!open || (open[1]![0] === '`' && line.slice(open[0].length).includes('`'))) { out.push(lines[i]!); continue; }
+    const close = fenceClose(open[1]!);
+    const end = lines.findIndex((l, j) => j > i && close.test(l.replace(/\r?\n$/, '')));
+    if (end < 0) return out.join('') + lines.slice(i).join('');
+    out.push('(code fence)\n');
+    i = end;
+  }
+  return out.join('');
+}
+
+/**
+ * The body without its opening, the lines above its first `<details>` fold or `## ` section, such as one a repository keeps open
+ * (after closed fences are gone; one inside an HTML comment does not count): R76 keeps that
+ * part to what changed for a user, why and what to do, so a number there is the subject of the PR (`58 fixed with gstack`,
+ * a published result), never one of its receipt counters. A body with no fold, or an opening longer than R76 allows
+ * (VISIBLE_LINES lines, VISIBLE_CHARS characters, measured on the body before its fences collapse, as the PR body shape check measures it), is checked whole.
+ */
+function withoutOpening(raw: string, rawUnfenced: string): string {
+  const [body, unfenced] = [raw, rawUnfenced].map(t => t.replace(/\r\n?/g, '\n')) as [string, string];
+  const lines = body.split(/(?<=\n)/);
+  const fold = sectionStart(body);
+  if (fold <= 0 || !lines.some(l => /^ {0,3}<details\b/i.test(l))) return body;
+  const opening = visibleOpening(unfenced.split(/(?<=\n)/).slice(0, Math.max(0, sectionStart(unfenced))).join(''));
+  return opening.length > VISIBLE_LINES || [...opening.join('\n')].length > VISIBLE_CHARS ? body : '(opening)\n' + lines.slice(fold).join('');
+}
 
 /**
  * The body without the `## Approvals` blocks gstack-approvals renders (lib/approval-record.ts renderRecord): the
@@ -54,7 +101,7 @@ function withoutApprovalsBlocks(body: string): string {
   for (let i = 0; i < lines.length; i++) {
     const line = bare(i);
     if (fence !== null) {
-      if (new RegExp(`^ {0,3}${fence[0] === '`' ? '`' : '~'}{${fence.length},}\\s*$`).test(line)) fence = null;
+      if (fenceClose(fence).test(line)) fence = null;
     } else if (FENCE_OPEN.test(line)) fence = FENCE_OPEN.exec(line)![1]!;
     else if (/^ {0,3}## Approvals\s*$/.test(line)) {
       const end = blockEnd(i);
@@ -66,8 +113,28 @@ function withoutApprovalsBlocks(body: string): string {
 }
 
 /**
+ * The body without the exception lines the receipt's own exceptions require: the `Documentation exception: …` line (GST-983) and each `Ruled note: …`, `Gate disposition: …`, `Mechanical retake: …` and `Test-lane exception: …` line (GST-1537, GST-2491, GST-1560, GST-1595). write and the receipt check want each word for word,
+ * and each quotes the owner's reason (`outside 1 and 2 skip detector`), not this PR's counters. Only a line whose
+ * trimmed text is a rendered line (a ruled note also as a `- ` or `* ` list item, bodyLineText), the test write applies, is left out; the same words inside a longer line stay
+ * prose. A marker line takes its place so the text on either side never joins into a claim.
+ */
+function withoutExceptionLines(body: string, receipt: Record<string, unknown>): string {
+  const lines = new Set<string>();
+  const ruled = new Set<string>();
+  const docs = receipt.docs === undefined ? undefined : parseReceiptDocs(receipt.docs);
+  const docsLine = docs?.ok ? docsExceptionLine(docs.docs) : null;
+  if (docsLine) lines.add(docsLine);
+  if (Array.isArray(receipt.ruled_notes)) for (const n of receipt.ruled_notes) ruled.add(`Ruled note: ${ruledNoteText(n as RuledNote)}`);
+  if (Array.isArray(receipt.gate_dispositions)) for (const d of receipt.gate_dispositions) lines.add(`Gate disposition: ${gateDispositionText(d as GateDisposition)}`);
+  if (Array.isArray(receipt.mechanical)) for (const l of receipt.mechanical) if (typeof l === 'string') lines.add(l);
+  for (const l of laneExceptionBodyLines(receipt.ci_carried)) lines.add(l);
+  if (!lines.size && !ruled.size) return body;
+  return body.split(/(?<=\n)/).map(l => (lines.has(l.trim()) || ruled.has(bodyLineText(l)) ? '(exception line)\n' : l)).join('');
+}
+
+/**
  * Every `<name>=<n>`, `<name>: <n>` and `<n> <name>` in the prose (the body
- * without its receipt block and its rendered Approvals block), where `<name>` is a counter's leaf key with `_`
+ * without its receipt block, its opening above the first fold, its code fences, its rendered Approvals block and its exception lines), where `<name>` is a counter's leaf key with `_`
  * matched as `_`, space or `-` and not part of a longer word (`3 pass-through`
  * is not a `pass` claim), compared with the receipt. A leaf key shared by
  * several counters (`pass` under every gate lane, `passed` under gate and ci)
@@ -77,7 +144,8 @@ function withoutApprovalsBlocks(body: string): string {
  * `<n> <name>` claim about the next key (#3513).
  */
 export function checkReceiptProse(receipt: Record<string, unknown>, body: string): ProseCheck {
-  const prose = withoutApprovalsBlocks(body.replace(BLOCK_RE, ''));
+  const raw = body.replace(BLOCK_RE, '');
+  const prose = withoutExceptionLines(withoutApprovalsBlocks(withoutOpening(withoutFences(raw), raw)), receipt);
   const byLeaf = new Map<string, Array<{ field: string; value: number }>>();
   for (const [field, value] of receiptCounters(receipt)) {
     const leaf = field.split('.').at(-1)!;

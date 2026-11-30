@@ -17,7 +17,7 @@
  * Callers: bin/gstack-approval-classes, bin/gstack-ship-receipt.
  */
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './spawn-sync';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { addedLines } from './banned-terms';
@@ -155,11 +155,13 @@ const NATIVE_DIFF = ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--n
 /**
  * Files changed between `diffBase` and `head` (the working tree when `head` is omitted), with added lines and blob ids.
  * Fails closed (`unreadable`) when the content diff cannot be read or its added lines disagree with git's numstat count.
+ * Both read the diff at --unified=0: with no context git trims the files' shared tail before diffing, which can align a
+ * repeated line (a blank one) differently than at its default context, so a numstat at another context can disagree.
  */
 export function changedFiles(repoRoot: string, diffBase: string, head?: string): ChangedFile[] | { error: string; unreadable: true } {
   const range = head ? [diffBase, head] : [diffBase];
   const names = git(repoRoot, [...NATIVE_DIFF, '--name-status', '-z', ...range], 120_000);
-  const counts = git(repoRoot, [...NATIVE_DIFF, '--numstat', '-z', ...range], 120_000);
+  const counts = git(repoRoot, [...NATIVE_DIFF, '--numstat', '--unified=0', '-z', ...range], 120_000);
   const diff = git(repoRoot, [...NATIVE_DIFF, '--unified=0', ...range], 120_000);
   if (!names.ok || !counts.ok || !diff.ok) return { error: `git diff ${range.join(' ')} failed; the content diff could not be read`, unreadable: true };
   const added = addedLines(diff.out);

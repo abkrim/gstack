@@ -18,8 +18,8 @@ call row of `price-gate`. gstack never reads these rules from prose in
   "scopes": { "full": { "deny": ["claude-fable-*"] } },
   "families": {
     "claude-opus": ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"],
-    "claude-fable": ["claude-fable-5-1", "claude-fable-5"],
-    "gpt-sol": ["gpt-6.1-sol", "gpt-6-sol"]
+    "claude-fable": ["claude-fable-5-2", "claude-fable-5-1"],
+    "gpt-sol": ["gpt-6.2-sol", "gpt-6.1-sol"]
   }
 }
 ```
@@ -66,7 +66,9 @@ unless the command says it is a smoke run.
 ## Which copy is read
 
 By default the reviewed copy is read: `git show origin/<base>:.gstack/eval-models.json`
-(`--base`, default origin/HEAD's branch). A branch cannot loosen the rules it
+(`--base`, default origin/HEAD's branch unless it names the checked-out branch,
+its upstream or HEAD's commit, then the PR's base, the remote's live HEAD, `main`
+or `master`). A branch cannot loosen the rules it
 is checked against. When the working-tree copy differs, an
 `EVAL_MODELS_NOTE:` line says so. `--models-from head` lints with the working-tree copy
 instead. Use it for the PR that adds or changes the file; the source label
@@ -78,7 +80,7 @@ than skipping the rules.
 ## Output
 
 ```
-EVAL_MODEL: claude-fable-5-1 scope=full denied (scopes.full.deny claude-fable-*) where=dry-run --arms
+EVAL_MODEL: claude-fable-5-2 scope=full denied (scopes.full.deny claude-fable-*) where=dry-run --arms
 EVAL_MODEL: claude-opus-5-5 scope=full ok (allow claude-*; newest in families.claude-opus) where=dry-run --arms
 EVAL_MODELS: fail refused=1/2 source=origin/main@0123456789ab:.gstack/eval-models.json
 ```

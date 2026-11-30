@@ -153,6 +153,7 @@ const REQUIRED_KEYS = [
   'USER_STREAK',
   'RETRO_CONTEXT',
   'GREPTILE_HISTORY',
+  'REVIEW_BOT_HISTORY',
   'TODOS_FILE',
   'SKILL_USAGE_LOG',
   'EUREKA_LOG',
@@ -250,16 +251,19 @@ describe('gstack-retro-metrics behavior', () => {
 
   test('aux inputs report present when the files exist under GSTACK_HOME', () => {
     fs.writeFileSync(path.join(tmpGstackHome, 'greptile-history.md'), '# history\n');
+    fs.writeFileSync(path.join(tmpGstackHome, 'review-bot-history.md'), '# history\n');
     fs.mkdirSync(path.join(tmpGstackHome, 'analytics'), { recursive: true });
     fs.writeFileSync(path.join(tmpGstackHome, 'analytics', 'skill-usage.jsonl'), '{}\n');
     try {
       const out = runMetrics(['--base', 'main', '--since', '2026-03-09T00:00:00']);
       expect(out).toMatch(/^GREPTILE_HISTORY: present /m);
+      expect(out).toMatch(/^REVIEW_BOT_HISTORY: present /m);
       expect(out).toMatch(/^SKILL_USAGE_LOG: present /m);
       expect(out).toMatch(/^RETRO_CONTEXT: absent$/m);
       expect(out).toMatch(/^EUREKA_LOG: absent$/m);
     } finally {
       fs.rmSync(path.join(tmpGstackHome, 'greptile-history.md'), { force: true });
+      fs.rmSync(path.join(tmpGstackHome, 'review-bot-history.md'), { force: true });
       fs.rmSync(path.join(tmpGstackHome, 'analytics'), { recursive: true, force: true });
     }
   });
@@ -402,6 +406,27 @@ describe('gstack-retro-metrics test census beyond JS/TS', () => {
     });
     try {
       expect(runMetrics(['--base', 'main', '--since', '2026-03-09T00:00:00'], dir)).toMatch(/^TEST_FILES_TOTAL: 5$/m);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Value: protects=a repo whose only test is a runner in tests/ with no test-style name (a Godot tests/run.gd) still
+  //   counts it, and engine sidecars (Godot .uid/.import, Unity .meta) never count as tests; fails_when=TEST_FILES_TOTAL
+  //   reads 0 there or the .uid sidecar counts as a changed test file; why_new=every census fixture names its tests by
+  //   convention; seam=none
+  test('a repo with no conventionally named tests counts code files in its test dir', () => {
+    const dir = fixtureRepo('gstack-rm-godot-', {
+      'games/brick.gd': 'extends Node\n',
+      'tests/run.gd': 'extends SceneTree\n',
+      'tests/run.gd.uid': 'uid://abc\n',
+      'tests/README.md': '# how to run\n',
+    });
+    try {
+      const out = runMetrics(['--base', 'main', '--since', '2026-03-09T00:00:00'], dir);
+      expect(out).toMatch(/^TEST_FILES_TOTAL: 1$/m);
+      expect(out).toMatch(/^TEST_FILES_CHANGED: 1$/m);
+      expect(out).toMatch(/^TEST_INSERTIONS: 1$/m);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

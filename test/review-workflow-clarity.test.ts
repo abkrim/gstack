@@ -296,7 +296,7 @@ test('review finalization ownership: required native completion and optional out
   const step = skill.slice(skill.indexOf('### 2. Fill the record'));
   const flat = step.replace(/\s+/g, ' ');
   expectMentions(flat, [['not', 'inconclusive', 'required']], 'flat');
-  expect(flat).toMatch(/`\/ship` named-risk acceptance cannot complete `\/review`/i);
+  expect(flat).toMatch(/`\/gstack-ship` named-risk acceptance cannot complete `\/review`/i);
   expectMentions(flat, [['cannot', 'substitute', 'native']], 'flat');
   expect(flat).toMatch(/structured-review gate still applies/i);
   expect(flat).toContain('zero counts and `completed:false`');
@@ -546,10 +546,10 @@ test('review clarity: settlement gates edits separately from incomplete required
   expectMentions(fix, [['stop', 'without', 'edits']], 'fix');
 });
 
-test('review clarity: Greptile reply choices never substitute for Fix-First approval', () => {
+test('review clarity: review bot reply choices never substitute for Fix-First approval', () => {
   const fix = skill.slice(skill.indexOf('## Step 5: Fix-First Review'), skill.indexOf('{{CROSS_REVIEW_DEDUP}}'));
-  expect(fix).toContain('VALID & ACTIONABLE Greptile findings');
-  const greptile = skill.slice(skill.indexOf('### Greptile comment resolution'), skill.indexOf('## Step 5.8:'));
+  expect(fix).toContain('VALID & ACTIONABLE review bot findings');
+  const greptile = skill.slice(skill.indexOf('### Review bot comment resolution'), skill.indexOf('## Step 5.8:'));
   const flat = greptile.replace(/\s+/g, ' ');
   expectMentions(flat, [['not', 'decisions', 'approval']], 'flat');
   expect(flat).toContain('B) Propose a code change');

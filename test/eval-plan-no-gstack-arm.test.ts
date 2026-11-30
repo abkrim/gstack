@@ -20,11 +20,13 @@ const dirs: string[] = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-no-gstack-arm-')); dirs.push(d); return d; };
 afterEach(() => { while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true }); });
 
-const BASE = ['Bars', 'Decoys', 'Stop rules', 'Held-out exposure'].map(s => `## ${s}\n- filled in\n`).join('\n');
+const RESULT_SECTIONS = '## Decisions\nif the variant passes more items: adopt it\nif there is no difference: keep the default\n\n## Scoring\njudge: none\npaired: yes\ninterval: 95%\nmdd: 2 of 9 items\n';
+const LOOP = '\n## Pilot\nshare: 10%\ncounted: no\nran: the part under test shows in each arm\'s own transcripts\njudge: labels checked on each arm\'s pilot outputs\nsupply: three development rows per arm at the planned rate\nunits: every task type, one each\nseed: 7, independent of the number of workers\n\n## Cost\npaid: $200\nmeter: $0\nledger: the private spend ledger\n\n## Held-out exposure\n- filled in\nanswers: other git refs and build caches checked on each task machine\ngrader: none, the scorer runs no git in the agent\'s repo\n';
+const BASE = ['Bars', 'Decoys', 'Stop rules'].map(s => `## ${s}\n- filled in\n`).join('\n') + '\n' + RESULT_SECTIONS + LOOP;
 const ARMS = (...ids: string[]) => `\n## Arms\n${ids.map(id => `- ${id} default settings, $0.01 per item`).join('\n')}\n`;
 const LOADED = '\n## Comparison\nstack: loaded\n';
-const NO_GSTACK = (o: Partial<Record<'arms' | 'inputs' | 'prompt' | 'panel' | 'report', string>> = {}) => {
-  const v = { arms: 'claude-opus-5-5#no-gstack', inputs: 'the same rows and fixture as the variants', prompt: 'the task text only; no SKILL.md, preamble, hooks or installed skills', panel: 'behavior, 3 trials, the same judge and labels', report: 'one row beside the variants in the results table', ...o };
+const NO_GSTACK = (o: Partial<Record<'arms' | 'inputs' | 'prompt' | 'panel' | 'report' | 'masking' | 'install' | 'audit', string>> = {}) => {
+  const v = { arms: 'claude-opus-5-5#no-gstack', inputs: 'the same rows and fixture as the variants', prompt: 'the task text only; no SKILL.md, preamble, hooks or installed skills', panel: 'behavior, 3 trials, the same judge and labels', report: 'one row beside the variants in the results table', masking: 'an empty directory bind-mounted over ~/.capy/drive/user-garry-tan and ~/.capy/drive/org-gstack-gbrain before the run agent starts', install: 'no gstack at ~/.local/share/gstack or ~/.claude/skills, checked before the run', audit: 'drive reads logged per arm; an arm that read a gstack skill file is contaminated and gets zero credit', ...o };
   return `\n## No-gstack arm\n${Object.entries(v).filter(([, x]) => x !== undefined).map(([k, x]) => `${k}: ${x}`).join('\n')}\n`;
 };
 const VARIANTS = ARMS('claude-opus-5-5#review-g', 'claude-opus-5-5#review-h', 'claude-opus-5-5#no-gstack');
@@ -71,6 +73,24 @@ describe('the No-gstack arm section', () => {
       }
     });
   }
+
+  for (const key of ['masking', 'install', 'audit'] as const) {
+    test(`masked arms: a missing, blank or "none" ${key}: line fails naming it`, () => {
+      for (const v of [undefined, ' ']) {
+        const r = checkPrereg(BASE + VARIANTS + LOADED + NO_GSTACK({ [key]: v } as Record<string, string>));
+        expect(r.ok).toBe(false);
+        expect(r.no_gstack.problems).toEqual([`missing ${key}`]);
+      }
+      const none = checkPrereg(BASE + VARIANTS + LOADED + NO_GSTACK({ [key]: 'none' } as Record<string, string>));
+      expect(none.ok).toBe(false);
+      expect(none.no_gstack.problems).toEqual([`${key}: none is not a plan`]);
+    });
+  }
+
+  test('the template asks for masking, install and audit lines', () => {
+    const t = preregTemplate('x');
+    for (const k of ['masking:', 'install:', 'audit:', 'contaminated']) expect(t).toContain(k);
+  });
 
   test('every model that loads a stack needs its own <model>#no-gstack arm: a two-model panel needs two', () => {
     const panel = ARMS('claude-opus-5-5', 'gpt-6.1-sol', 'claude-opus-5-5#no-gstack');
@@ -171,13 +191,20 @@ describe('gstack-eval-plan prereg --check', () => {
     return { code: r.status, out: r.stdout ?? '', err: r.stderr ?? '' };
   };
 
-  test('a loaded comparison without the arm: one PREREG line out of 6, PREREG_NO_GSTACK_ARM on stderr, exit 1', () => {
+  test('a loaded comparison without the arm: one PREREG line out of 10, PREREG_NO_GSTACK_ARM on stderr, exit 1', () => {
     const r = run(BASE + VARIANTS + LOADED);
     expect(r.code).toBe(1);
-    expect(r.out).toMatch(/^PREREG: incomplete present=6\/6 stack=loaded no_gstack_arm=missing file=/m);
+    expect(r.out).toMatch(/^PREREG: incomplete present=10\/10 stack=loaded no_gstack_arm=missing file=/m);
     expect(r.err).toContain('missing section');
     expect(r.err).toContain('(PREREG_NO_GSTACK_ARM)');
     expect(r.err).not.toContain('(PREREG_INCOMPLETE)');
+  });
+
+  test('an arm without a mask is refused with PREREG_NO_GSTACK_ARM naming the line', () => {
+    const r = run(BASE + VARIANTS + LOADED + NO_GSTACK({ masking: undefined }));
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('missing masking');
+    expect(r.err).toContain('(PREREG_NO_GSTACK_ARM)');
   });
 
   test('missing sections and arm problems both print, PREREG_INCOMPLETE first', () => {
@@ -191,9 +218,9 @@ describe('gstack-eval-plan prereg --check', () => {
   test('complete: PREREG: ok with stack=loaded no_gstack_arm=ok; an opt-out prints stack=none', () => {
     const ok = run(BASE + VARIANTS + LOADED + NO_GSTACK());
     expect(ok.code, ok.out + ok.err).toBe(0);
-    expect(ok.out).toMatch(/^PREREG: ok present=6\/6 stack=loaded no_gstack_arm=ok file=/m);
+    expect(ok.out).toMatch(/^PREREG: ok present=10\/10 stack=loaded no_gstack_arm=ok file=/m);
     const none = run(BASE + ARMS('claude-opus-5-5') + '\n## Comparison\nstack: none\nwhy: scorer calibration\n');
     expect(none.code, none.out + none.err).toBe(0);
-    expect(none.out).toMatch(/^PREREG: ok present=6\/6 stack=none file=/m);
+    expect(none.out).toMatch(/^PREREG: ok present=10\/10 stack=none file=/m);
   });
 });

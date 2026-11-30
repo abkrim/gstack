@@ -31,6 +31,10 @@ export interface Amendment {
 export interface CappedDelta {
   k: number; phase: string; round: number; cap: number; old_plan_sha256: string; new_plan_sha256: string; added: number; removed: number;
   status: 'pending' | 'accepted' | 'reopened'; at: string; decided_at?: string;
+  /** Accepted with no gate item: the revise only incorporated `decisions`, recommendations the owner took in his own words (kept on those decision rows), so nobody re-reviewed it (OWNER_RECS_AT_CAP). */
+  basis?: string; decisions?: string[];
+  /** A ruling that closes that open note (`gstack-autoplan rule`), as a ruled note closes a finding /ship leaves open after round two. */
+  ruling?: { by: string; reason: string; owner_ref?: string; at: string };
 }
 /** Why a run stopped `incomplete` with work left: the structured budget_exhausted stop `resume` lifts after a budget raise. */
 export interface RunStop {
@@ -50,6 +54,8 @@ export interface PhaseState {
   deferred?: DeferredClose;
   /** A confirm round (r > 1): the revision this phase last reviewed. */
   confirm?: { round: number; previous_sha256?: string; added: number; removed: number };
+  /** A lean run's draft code: the diff against the base hashed in snapshot_dir/draft.diff, or why there is none (lib/autoplan-lean.ts). */
+  draft?: import('./autoplan-lean').DraftInput;
   /** Revisions bound to this phase without re-review: every incorporated decision was below High (lib/autoplan-revise.ts). */
   rebound?: Array<{ k: number; from: string; to: string; decisions: string[]; at: string }>;
 }
@@ -74,6 +80,10 @@ export interface RunState extends RunManifest {
   carry_forward?: boolean; carry_check_cap_usd?: number; carry?: import('./autoplan-carry').CarryRecord;
   /** `next --ceo-only` (lib/autoplan-ceo-only.ts): the CEO phase alone, no gate, ends `reviewed`; never set by a scope marker. */
   ceo_only?: boolean;
+  /** The R65 lean run (lib/autoplan-lean.ts): eng alone, one merged native reviewer, one round, one gate revision; fixed at init. */
+  lean?: import('./autoplan-lean').LeanMode;
+  /** Shadow mode (lib/autoplan-shadow.ts): fixed at init from GSTACK_AUTOPLAN_SHADOW or autoplan_shadow and never re-read; absent reads off. */
+  shadow?: import('./autoplan-shadow').ShadowSwitch;
 }
 
 export const TERMINAL_VOICE_STATUSES = ['completed', 'disabled', 'unavailable', 'failed', 'skipped'] as const;

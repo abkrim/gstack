@@ -17,7 +17,7 @@ import { capyHost, type CapyHost } from './helpers/capy-host';
 
 const REPO = path.resolve(import.meta.dir, '..');
 const DEPS = [
-  'bin/gstack-upgrade', 'bin/gstack-bun-version.sh', 'bin/gstack-paths', 'bin/gstack-state-root.sh',
+  'bin/gstack-upgrade', 'bin/gstack-bun-version.sh', 'bin/gstack-paths', 'bin/gstack-state-root.sh', 'bin/gstack-lock.sh',
   'bin/gstack-egress-lib.sh', 'bin/gstack-egress-receipt', 'lib/egress-receipt.ts', 'lib/state-root.ts',
   'bin/gstack-lease', 'bin/gstack-harness-pid.sh', 'bin/gstack-install-verdict.sh', 'bin/gstack-ff-update',
 ];
@@ -130,6 +130,27 @@ describe('gstack-upgrade', () => {
     expect(f.run().stdout).toContain('gstack-upgrade: current 1.0.1');
   });
 
+  test('telemetry: one upgrade_completed per run with its upgrade_error and from-version; --check sends nothing', () => {
+    const f = fixture();
+    const telLog = path.join(f.host.base, 'calls.log.tel');
+    write(path.join(f.root, 'bin/gstack-telemetry-log'), '#!/usr/bin/env bash\necho "$*" >> "$UPGRADE_LOG.tel"\n', 0o755);
+    const tel = () => fs.existsSync(telLog) ? fs.readFileSync(telLog, 'utf8').trim().split('\n').filter(Boolean) : [];
+    expect(f.run(['--check']).status).toBe(1);
+    expect(tel()).toEqual([]);
+    fs.writeFileSync(path.join(f.root, 'README.md'), 'local edit\n');
+    expect(f.run().status).toBe(3);
+    f.git(['checkout', '--', 'README.md']);
+    expect(f.run([], { STUB_SETUP_EXIT: '1' }).status).toBe(1);
+    const retry = f.run();
+    expect(retry.status, retry.stdout + retry.stderr).toBe(0);
+    const ev = '--no-sweep --event-type upgrade_completed';
+    expect(tel()).toEqual([
+      `${ev} --outcome error --from-version 1.0.0 --upgrade-error refused_dirty`,
+      `${ev} --outcome error --from-version 1.0.0 --upgrade-error setup_failed`,
+      `${ev} --outcome success --from-version 1.0.0 --upgrade-error none`,
+    ]);
+  });
+
   test('a Capy install (the installer marker) runs bin/gstack-capy-install instead of setup', () => {
     const f = fixture();
     write(path.join(f.root, 'bin/gstack-capy-install'), '#!/usr/bin/env bash\necho "capy-install $*" >> "$UPGRADE_LOG"\necho "gstack: ok $(cat VERSION) for=autoplan"\n', 0o755);
@@ -216,14 +237,14 @@ describe('gstack-upgrade', () => {
   // every session's lease names capy-server and the caller's own-ancestry
   // exclusion used to drop a sibling's fresh lease: a hand-run upgrade moved the checkout.
   describe('a lease held by a shared harness (capy-server) ancestor', () => {
-    const underHarness = (f: ReturnType<typeof fixture>, harness: string, ageMinutes: number, extra: Record<string, string> = {}) => {
+    const underHarness = (f: ReturnType<typeof fixture>, harness: string, ageMinutes: number, extra: Record<string, string> = {}, lease = 'bash "$1" touch --root "$2" --pid $$ || exit 9') => {
       const bin = path.join(f.host.base, 'harness');
       fs.mkdirSync(bin, { recursive: true });
       const exe = path.join(bin, harness);
       if (!fs.existsSync(exe)) fs.copyFileSync(fs.realpathSync(spawnSync('bash', ['-c', 'command -v bash'], { encoding: 'utf8', timeout: 30_000 }).stdout.trim()), exe);
       fs.chmodSync(exe, 0o755);
       const script = [
-        'bash "$1" touch --root "$2" --pid $$ || exit 9',
+        lease,
         '[ "$4" -gt 0 ] && "$5" -e "const t = Date.now() / 1000 - Number(process.argv[2]) * 60; require(\'fs\').utimesSync(process.argv[1], t, t)" "${GSTACK_LEASE_DIR:-$(git -C "$2" rev-parse --absolute-git-dir)/gstack-leases}/$$" "$4"',
         'bash "$3"',
         'echo "exit=$?"',
@@ -239,6 +260,21 @@ describe('gstack-upgrade', () => {
       expect(f.git(['rev-parse', 'HEAD'])).toBe(f.a);
       const forced = underHarness(f, 'capy-server', 0, { GSTACK_UPGRADE_FORCE: '1' });
       expect(forced.stdout, forced.stdout + forced.stderr).toContain('exit=0');
+      expect(f.git(['rev-parse', 'HEAD'])).toBe(f.b);
+    });
+
+    // GST-1205: a finished /ship run's lease used to block the upgrade for 120 minutes.
+    test('a lease whose runs all finished (gstack-lease release) no longer blocks; a sibling run still open on the same harness does', () => {
+      const touch = (id: string) => `bash "$1" touch --root "$2" --pid $$ --run "$$-${id}"`;
+      const release = (id: string) => `bash "$1" release --root "$2" --pid $$ --run "$$-${id}"`;
+      const f = fixture();
+      const open = underHarness(f, 'capy-server', 0, {}, `${touch('1-a')} && ${touch('2-b')} && ${release('1-a')} || exit 9`);
+      expect(open.stdout, open.stdout + open.stderr).toContain('exit=3');
+      expect(open.stderr).toContain('(UPGRADE_BUSY)');
+      expect(f.git(['rev-parse', 'HEAD'])).toBe(f.a);
+      const finished = underHarness(f, 'capy-server', 0, {}, `${touch('1-a')} && ${release('1-a')} || exit 9`);
+      expect(finished.stdout, finished.stdout + finished.stderr).toContain('exit=0');
+      expect(finished.stderr).not.toContain('UPGRADE_BUSY');
       expect(f.git(['rev-parse', 'HEAD'])).toBe(f.b);
     });
 

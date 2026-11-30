@@ -35,9 +35,6 @@ const BUILT_ARTIFACT_ALLOWLIST = [
   'design/dist/',
   'make-pdf/dist/',
   'bin/gstack-global-discover', // compiled from bin/gstack-global-discover.ts at build time
-  'bin/gstack-cso-core',
-  'bin/gstack-cso-launcher',
-  'bin/gstack-cso-watchdog',
 ];
 
 /**
@@ -82,6 +79,7 @@ beforeAll(() => {
     '_FOREIGN_SKIPPED_ENTRIES=()',
     '_BACKED_UP_SKILL_MDS=()',
     `_SKILL_BACKUP_ROOT="${os.tmpdir()}/gstack-harness-backups-${process.pid}"`,
+    `. "${path.join(ROOT, 'bin/gstack-skill-name.sh')}"`,
     extractFn('link_claude_skill_dirs'),
     `link_claude_skill_dirs "${ROOT}" "${installDir}"`,
   ].join('\n');
@@ -137,9 +135,9 @@ describe('link_claude_skill_dirs installs every runtime asset (#2317, #2454)', (
   });
 
   test('sections/ still installs for carved skills', () => {
-    expect(fs.existsSync(path.join(installDir, 'ship', 'sections'))).toBe(true);
+    expect(fs.existsSync(path.join(installDir, 'gstack-ship', 'sections'))).toBe(true);
     expect(
-      fs.readdirSync(path.join(installDir, 'ship', 'sections')).length,
+      fs.readdirSync(path.join(installDir, 'gstack-ship', 'sections')).length,
     ).toBeGreaterThan(0);
   });
 
