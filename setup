@@ -3921,18 +3921,19 @@ link_kimi_skill_dirs() {
   local linked=()
 
   if [ ! -d "$kimi_dir" ]; then
-    echo "  Generating .agents/ skill docs..."
-    ( cd "$gstack_dir" && bun run gen:skill-docs --host kimi )
+    echo "  Generating .kimi-code/ skill docs..."
+    ( cd "$gstack_dir" && bun_cmd run gen:skill-docs --host kimi ${_DISABLED_CSV:+"--disabled-skills=$_DISABLED_CSV"} ${_PLAN_MODE_ARG:+"$_PLAN_MODE_ARG"} )
   fi
 
   if [ ! -d "$kimi_dir" ]; then
-    echo "  warning: .agents/skills/ generation failed — run 'bun run gen:skill-docs --host kimi' manually" >&2
+    echo "  warning: .kimi-code/skills/ generation failed — run 'bun run gen:skill-docs --host kimi' manually" >&2
     return 1
   fi
 
   for skill_dir in "$kimi_dir"/gstack*/; do
     if [ -f "$skill_dir/SKILL.md" ]; then
       skill_name="$(basename "$skill_dir")"
+      case "${_DISABLED_SKILLS:- }" in *" ${skill_name#gstack-} "*) _remove_disabled_host_entry "$skills_dir/$skill_name"; continue ;; esac
       [ "$skill_name" = "gstack" ] && continue
       target="$skills_dir/$skill_name"
       if [ -L "$target" ] || [ ! -e "$target" ]; then
