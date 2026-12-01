@@ -919,11 +919,12 @@ accepts, every job that must have passed (each exactly once), and the artifact
 holding the run's `tree.json`. `max_age_hours` (1–168, default 24) bounds how
 old the run may be, and `os` (`Linux`, `macOS`, `Windows`) requires
 `tree.json` to record that runner OS. <a id="skippable"></a>`skippable`
-(`{ jobs, gate, scripts }`, GST-1190) lets named jobs be skipped by a path
-filter: a skipped job counts only in a `pull_request` run (whose gate diffs
+(`{ jobs, gate, scripts, dispatch? }`, GST-1190) lets named jobs be skipped by a
+path filter: a skipped job counts only in a `pull_request` run (whose gate diffs
 against the pull request's base; a push or dispatch gate diffs against the last
-push, which the branch's push history controls), when the `gate` job (the one
-whose output decides the skip) succeeded in the same attempt, and the workflow
+push, which the branch's push history controls), or in a `workflow_dispatch` run
+of a profile that opts in with [`dispatch: true`](#skippable-dispatch), when
+the `gate` job (the one whose output decides the skip) succeeded in the same attempt, and the workflow
 file plus the gate's inputs are byte-identical to `origin/<base>`. Those inputs
 are the declared `scripts`, which must list every repo file the gate reads,
 plus every path the gate job's steps name in the base copy of the workflow
@@ -938,6 +939,53 @@ its own job: `run_id`, `run_attempt`, `event`, `sha` (or `head_sha`),
 `tree` (`git rev-parse HEAD^{tree}` as tested), `files` (every test file the
 run executed), `tests` (the count) and, with `os`, the runner OS or a list of
 every OS the run's test jobs ran on (the profile's `os` must be one of them).
+
+<a id="skippable-dispatch"></a>**Path-skipped jobs on a `workflow_dispatch` run: `skippable.dispatch` (GBRA-108).** A
+`push` or `workflow_dispatch` gate normally diffs against whatever the branch last pushed, so by default only a
+`pull_request` run's skip counts. A repository whose gate diffs against the base on a dispatch too (it reads the
+dispatched branch's open pull request, say) can opt a profile in with `"dispatch": true`. A skipped job in a
+`workflow_dispatch` run then counts, and so does a job the run's matrix left out entirely, only when all of these hold:
+
+1. the base branch's profile lists the job under `skippable.jobs` and sets `skippable.dispatch` to `true`;
+2. the `gate` job succeeded in the same attempt and its own log holds the line `GSTACK_SKIP <exact job name>` for that
+   job, printed by the gate (`echo "GSTACK_SKIP native-locks / darwin-x64 / Bun 1.4.4"`), so the gate, not a dispatch
+   input, decided the skip;
+3. the workflow file and every gate input (`skippable.scripts`, the paths the gate's steps name, `package.json` when it
+   runs a package script) are byte-identical at the run's head commit and at `origin/<base>`.
+
+A job that failed, was cancelled or timed out still refuses as `job_not_success`; a skip without the gate's line, with a
+red or missing gate, with changed gate inputs, of a job `skippable` does not list, or in a `push` run refuses as
+`job_skipped` (`job_missing` for a job the matrix left out). Main-push reuse and land's merged-tree run never take a
+skip, so a tree whose job was skipped is never reused where that job is required. gstack's own profiles do not set
+`dispatch`, so its Free Tests dispatch runs stay strict. List every file that decides the skip in `scripts`, including
+a reusable workflow the gate's output feeds (its matrix `exclude:` is part of the decision), and never let the gate
+print untrusted text, such as a changed file's name, at the start of a log line:
+
+```json
+"native-locks.yml/native": {
+  "workflow": "test.yml",
+  "events": ["workflow_dispatch", "push"],
+  "jobs": ["full-suite", "native-locks / linux-x64-glibc / Bun 1.4.4", "native-locks / darwin-arm64 / Bun 1.4.4", "native-locks / darwin-x64 / Bun 1.4.4"],
+  "artifact": "full-suite-tree",
+  "skippable": {
+    "jobs": ["native-locks / darwin-arm64 / Bun 1.4.4", "native-locks / darwin-x64 / Bun 1.4.4"],
+    "gate": "changes",
+    "scripts": ["scripts/ci-macos-scope.sh", "scripts/ci-native-scope.sh", ".github/workflows/native-locks.yml"],
+    "dispatch": true
+  }
+}
+```
+
+<a id="skippable-dispatch-all"></a>**When the gate skips every job of a platform lane's profile (GBRA-963).** A
+dispatch run whose gate skipped every job its profile lists (a TypeScript-only change on a workflow whose one job is a
+macOS cell, say) ran no tests, so it has no `tree.json` and no runner OS to check. `gstack-pregate clear --remote
+<lane> --run-url <url>` still clears that platform lane from it when every check above holds for every job and the run
+is at pregate.json's exact head and tree (a stamp-only predecessor refuses as `gate_skipped_head_mismatch`). The
+receipt says so: `run tree=<tree> tests=0 gate_skipped=<n> runs=…`, where n counts the lane's selected test files the
+gate skipped. A rerun at the same head and tree keeps that receipt only while the base commit is unchanged. The remote gate,
+a `test_backend/<backend>` obligation and a Linux lane never clear this way, a profile with even one job that ran still needs that job's
+`tree.json`, OS and tests, and CI carry, main-push reuse and land's merged-tree run still refuse such a run as
+`artifact_missing`.
 
 <a id="tree-log-step"></a>**When artifact storage is full: `tree_log_step` (HARN-118).** A
 private repository whose GitHub Actions storage quota is spent still runs its
@@ -1106,7 +1154,8 @@ verification is named with its own reason (`fork_run`, `event_mismatch`,
 `os_mismatch`, `api_error`, …); the clear-level codes are `base_mismatch`,
 `no_verified_run`, `tree_mismatch` (runs on different trees),
 `tree_not_stamp_only`, `no_tests`, `inventory_failed`, `inventory_empty`,
-`skipped_failed`, `paid_only`, `inventory_uncovered` (the remote gate) and `tests_uncovered` (a lane's own
+`skipped_failed`, `paid_only`, `gate_skipped_not_platform` and `gate_skipped_head_mismatch`
+([all jobs skipped](#skippable-dispatch-all)), `inventory_uncovered` (the remote gate) and `tests_uncovered` (a lane's own
 selected tests). A wrong run count, a repeated run or a lane with no
 profile is a usage error (exit 2), not a REUSE refusal.
 
@@ -1144,9 +1193,21 @@ says to rerun the workflow and clear with the green run. The check reads the
 run's newest attempt, so a `/job/<id>` or `/attempts/<n>` link is judged by
 the whole run, not that job or attempt, and the lane records
 `https://github.com/<repo>/actions/runs/<id>/attempts/<n>` for the attempt it
-judged rather than the link you passed. The job (apart from a caller run's
-`<calling job> / <lane job>` above), tree and age are not
-checked there; that is what a run profile adds. `test_backend/<backend>` lanes and `--bundle-lane` are
+judged rather than the link you passed. A run of the lane's own workflow is
+bound to what pregate.json recorded too (GST-4324): it must have run at
+pregate.json's head (`head_mismatch` otherwise) and that head's tree must be
+pregate.json's tree (`tree_mismatch`; a `pull_request` run at that head counts,
+since GitHub's merge holds every line of it). The lane's own job must appear in
+the run (`job_missing`), each of its matrix cells the run holds (`<job> (<values>)`;
+a cell a dynamic matrix left out is not checked) must have succeeded (`job_not_success` for a failed, cancelled or timed-out cell), and a
+skipped cell counts only when a base run profile on the same workflow lists it
+under `skippable` and the skip passes that profile's gate checks
+([skippable](#skippable), [on a dispatch](#skippable-dispatch)); any other skip
+refuses as `job_skipped`. A job named only by an expression (`name: ${{ matrix.label }}`)
+refuses as `job_missing`, since no run job can be matched to it, and the run is
+read again before the receipt is written (`run_changed` when a new attempt
+started meanwhile). The test files and age are not checked there; that is
+what a run profile adds. `test_backend/<backend>` lanes and `--bundle-lane` are
 unchanged. When the base config or the GitHub origin cannot be read, `--run`
 fails, and so do `--run-url` and `--bundle-lane` unless the base was read and
 shows the lane has no profile; then the lane is recorded as before, with a
@@ -1177,8 +1238,8 @@ same split `scripts/ubicloud/pregate-remote.sh` makes before it runs. A
 `pull_request` run counts only when the branch already contains its base
 (the merge commit's tree is the head's), so a branch behind main still needs
 the gate or a fresh run. No lane has a profile, so every macOS and Windows lane
-still clears by `--run-url`, checked for its workflow file and a green
-conclusion. On main the free tier's Windows smoke lane is
+still clears by `--run-url`, checked for its workflow file, a green
+conclusion, pregate.json's head and tree, and its own job's outcome. On main the free tier's Windows smoke lane is
 `windows-smoke.yml/windows-smoke`, and a `windows-smoke.yml` run clears it.
 One narrower Windows lane is owed only when a branch selects its own test
 files: `windows-setup-e2e.yml/windows-setup` (cleared by a
@@ -2084,8 +2145,10 @@ those, each with its scope and its reason:
 - `paths` are contained globs over the added file's repo path; `pattern` is a
   regular expression matched **at the finding's position in the added line**
   and ending at a token boundary, so a dummy token's shape never covers a real
-  key that shares its line or starts the same way. One of the two is required;
-  `reason` always is, and the record repeats it.
+  key that shares its line or starts the same way (`patterns` holds several,
+  [below](#allowlist-patterns)). One of the two is required; `reason` always
+  is, and the record repeats it. A whole file, byte for byte, is a pin entry
+  ([below](#allowlist-pins)).
 - **`env.value` is never allowlisted.** It is the real value of a
   credential-named variable of the environment pregate ran in (#3449), found in
   the added lines whatever its shape. Validation refuses an entry naming it
@@ -2231,6 +2294,90 @@ carries the entries' digest, so a changed list is a changed input. The list is
 read from the base branch's copy (reviewed) or the user-owned file, like every
 other key; an unparsed scanner report keeps its exit-code verdict and is never
 allowlisted.
+
+<a id="allowlist-pins"></a>
+### Pin entries: exact files, by SHA-256
+
+A vendored fixture (an upstream project's test keys and placeholder logins in
+a built tarball) is benign as a whole file, but a shape regex cannot tell its
+placeholders from a real key someone slips into the same file later. A pin
+entry names the file's exact bytes instead (GST-4446, HARN-202):
+
+```json
+{ "allowlist": [
+    { "findings": ["env.kv", "db.url_with_password", "pem.private_key"],
+      "files": { "tasks/rt-10/environment/c0.tar": "<sha256 of the file's bytes>" },
+      "source": "example/upstream@0123abcd, built by scripts/build.ts --check",
+      "reason": "upstream test keys and placeholder logins in vendored code" } ] }
+```
+
+- It covers a listed finding only in a listed file whose bytes the check
+  hashed to the pinned SHA-256. One changed byte unpins the file and every
+  finding in it is kept again; the same bytes at another path are not covered;
+  a finding id the entry does not list (a new scanner rule included) is kept.
+  `env.value` and `engine.*` are never covered.
+- The digest is of the whole file. pregate never unpacks an archive: a `.tar`
+  is scanned as one file's bytes, so a pin covers the whole tar, not a member.
+  Compressed archives (`.tar.gz`, `.zip`) read as noise to every rule, pinned
+  or not.
+- The bytes are trusted only when they are provably the bytes git diffed: the
+  file is tracked as a plain file (mode 100644) with no merge conflict, no
+  assume-unchanged or skip-worktree flag, no `.gitattributes` `filter`, `ident`
+  or `working-tree-encoding`, it is a regular file (not a symlink), and its
+  bytes hash to the staged blob. Otherwise the pin is inert and the row says
+  why (`allowlist[3] pin for <file> did not apply (git does not track it: …);
+  its findings are kept: env.kv 515`). An untracked or edited-but-uncommitted
+  file is inert locally; CI's checkout meets every condition.
+- Pins count only from the base branch's copy or the user-owned file. Under
+  `--policy-from head` the allowlist is frozen, and with no base policy (the
+  bootstrap) every pin is inert. So a PR can never pin its own bytes: a
+  regenerated fixture lands its new pin on the base branch first, in its own
+  PR, then the PR that adds the bytes. When that pin is stale, the
+  `PREGATE_SECRETS` fix says to re-pin instead of rotating a credential.
+- Files are exact repo-relative paths (no globs), each pinned in one entry
+  only. A path holding U+FFFD is refused: an invalid UTF-8 byte in a git
+  path reads as that character, so two different files could share one pin; `findings` lists at most 32 ids or categories; `source` says on one
+  line where the bytes come from (upstream repository@commit and the command
+  that built them); `reason` as always. At most 1,024 files are pinned per
+  policy, apart from the 64 shape entries.
+- The record names what each pin vouched for: `allowlist[3] pin covered env.kv
+  515, pem.private_key 15 in 30 files (source: …)`, and `inputs.pins` records
+  each pinned file's digest or why it was inert.
+
+**Writing one.** `gstack-pregate pin <path>... --source "<upstream@commit and
+generator>" --reason "<why>"` prints the entry for committed files on disk:
+`PIN_EVIDENCE:` lines (each finding id's count and up to five masked previews,
+never a whole value), then `PIN_ENTRY: <json>`. It refuses
+(`PREGATE_PIN_REFUSED`) a file the check could not trust (the reasons above),
+a configured credential's value (`env.value`) or a scanner refusal, and any
+provider-format key or private key (`aws.access_key`, `stripe.secret`,
+`pem.private_key`, …) not named with `--accept <id>`; only the generic shapes
+(`env.kv`, `db.url_with_password`, `creds.basic_auth_url`) and non-secret
+categories need no `--accept`. `--into <index>` merges into an existing pin
+entry of the working-tree policy (a file already pinned elsewhere prints a
+`PIN_NOTE:`). It never writes the policy. The policy PR's reviewer sees only
+hashes, so its body carries the `PIN_EVIDENCE:` lines and a link to the commit
+that holds the bytes, and `source` names how anyone can rebuild them.
+review_vendored ([vendored-code.md](vendored-code.md)) is the sibling for
+source files copied verbatim from an upstream commit; a pin covers built files
+that no upstream holds byte for byte.
+
+<a id="allowlist-patterns"></a>
+### Several patterns, and the caps
+
+A shape entry may hold `patterns` (up to 8, each under 256 characters, any one
+may match) instead of one `pattern`, so one rule can carry several anchored
+shapes without a 256-character alternation. The policy holds at most 64 shape
+entries and 16,384 pattern characters in all (64 × 256, the most it could hold
+before), so `patterns` adds readability, not bypass surface. Each pattern is
+tested on at most 4,096 characters from the finding's column; when the line
+runs past that, a match of 4,096 characters or more never covers, because the
+boundary there is the cut, not the text, and a pattern with a lookahead or a `$`
+is tested on the whole rest of the line, so the window never covers what the
+whole line would not. `gstack-pregate validate` warns
+(`PREGATE_PATTERN_WARN`, never a failure) on a pattern that can backtrack
+heavily: a backreference, an unbounded quantifier on a group that already
+holds one, or two side by side (`\w*\w*`).
 
 <a id="environment"></a>
 ## Environment failures, apart from diff failures
