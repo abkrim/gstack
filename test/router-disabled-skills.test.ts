@@ -39,6 +39,20 @@ describe('C8: disabled skills leave the rendered router', () => {
     });
   }
 
+  for (const host of ['claude', 'codex'] as const) {
+    test(`${host}: every preamble drops a disabled skill from the PROACTIVE core list and names it as off`, async () => {
+      const out = fs.mkdtempSync(path.join(tmp, `${host}-pre-`));
+      expect((await runGeneration({ host, outputRoot: out, disabledSkills: ['gstack-ship'] })).exitCode).toBe(0);
+      const files = spawnSync('grep', ['-rl', '--include=*.md', '`core`: only', out], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean);
+      expect(files.length).toBeGreaterThan(1);
+      for (const f of files) {
+        const line = fs.readFileSync(f, 'utf8').split('\n').find(l => l.includes('`core`: only'))!;
+        expect(line).toContain('`core`: only /office-hours, /review, /qa.');
+        expect(line).toContain('Disabled on this install (never invoke or suggest them): `/ship`.');
+      }
+    });
+  }
+
   test('the CLI flag rejects anything but skill names', () => {
     const r = spawnSync(process.execPath, ['scripts/gen-skill-docs.ts', '--host', 'claude', '--dry-run', '--disabled-skills', 'retro,$(touch x)'],
       { cwd: ROOT, encoding: 'utf8', timeout: 60_000 });

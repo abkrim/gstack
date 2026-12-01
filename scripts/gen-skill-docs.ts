@@ -211,8 +211,30 @@ function rewriteInstallRoot(content: string, hostConfig: HostConfig, installRoot
  * of an "A or B" rule) and says which skills are off. The router itself and
  * the way back (gstack-upgrade) can never be disabled.
  */
+/** Normalized names of the skills this install disabled (`gstack-ship`, `/ship` → `ship`); the router and upgrader never count. */
+function disabledSet(disabled: string[]): Set<string> {
+  return new Set(disabled.map(n => n.replace(/^\//, '')).filter(n => n !== 'gstack' && n !== 'gstack-upgrade').map(n => n.replace(/^gstack-/, '')));
+}
+
+/**
+ * Every skill's preamble names the skills PROACTIVE `core` may suggest. A
+ * disabled skill there is still suggested, so drop it from that list and say
+ * it is off on the same line. No disabled skills leaves the text untouched.
+ */
+function noteDisabledSkillsInPreamble(content: string, disabled: string[]): string {
+  const off = disabledSet(disabled);
+  if (off.size === 0) return content;
+  return content.replace(/^(If `PROACTIVE` is `off`:.*?`core`: only )([^.]+)(\..*)$/m, (_m, head: string, list: string, tail: string) => {
+    const refs = list.split(', ');
+    const kept = refs.filter(ref => !off.has(ref.replace(/^[/$](?:gstack-)?/, '')));
+    if (kept.length === refs.length) return _m;
+    const names = [...off].map(n => `\`/${n}\``).join(', ');
+    return `${head}${kept.length ? kept.join(', ') : 'none'}${tail} Disabled on this install (never invoke or suggest them): ${names}.`;
+  });
+}
+
 function omitDisabledSkills(content: string, disabled: string[]): string {
-  const off = new Set(disabled.map(n => n.replace(/^\//, '')).filter(n => n !== 'gstack' && n !== 'gstack-upgrade').map(n => n.replace(/^gstack-/, '')));
+  const off = disabledSet(disabled);
   if (off.size === 0) return content;
   const isOff = (ref: string) => off.has(ref.replace(/^`\/(?:gstack-)?|`$/g, ''));
   const routed = content.split('\n').flatMap(line => {
@@ -813,6 +835,7 @@ function processExternalHost(
 function renderSharedPreamble(ctx: TemplateContext, hostConfig: HostConfig, options: RenderOptions): string {
   let content = generateSharedPreambleFile(ctx);
   content = ctx.host === 'claude' ? rewriteSectionBase(content, options.contentLinkRoot) : applyHostRewrites(content, hostConfig);
+  content = noteDisabledSkillsInPreamble(content, options.disabledSkills);
   content = rewriteInstallRoot(insertRuntimePreludes(rewriteCarvedSectionRefs(content, ctx), ctx), hostConfig, options.installRoot);
   return GENERATED_HEADER.replace('{{SOURCE}}', 'scripts/resolvers/preamble-hoist.ts') + content;
 }
@@ -893,6 +916,7 @@ function processTemplate(tmplPath: string, host: Host, options: RenderOptions): 
   // --out-dir: repoint section-base paths to the out-dir (no-op otherwise).
   if (host === 'claude') content = rewriteSectionBase(content, options.contentLinkRoot);
   if (skillDir === '' || skillDir === '.') content = omitDisabledSkills(content, [...options.disabledSkills, ...excludedSkillDirs(options.modules)]);
+  content = noteDisabledSkillsInPreamble(content, options.disabledSkills);
   content = rewriteInstallRoot(insertRuntimePreludes(rewriteCarvedSectionRefs(content, ctx), ctx), currentHostConfig, options.installRoot);
 
   const preamble = hoistsPreamble(ctx) && tmplContent.includes('{{PREAMBLE}}') && !effectiveSuppressedResolvers(currentHostConfig, options).has('PREAMBLE')
